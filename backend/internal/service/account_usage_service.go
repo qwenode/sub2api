@@ -172,8 +172,8 @@ type AntigravityQuotaWindow struct {
 }
 
 type AntigravityModelQuota struct {
-	Utilization int    `json:"utilization"`
-	ResetTime   string `json:"reset_time"`
+	Utilization float64 `json:"utilization"` // 使用率 0-100
+	ResetTime   string  `json:"reset_time"`  // 重置时间 ISO8601
 }
 
 type AntigravityModelDetail struct {
