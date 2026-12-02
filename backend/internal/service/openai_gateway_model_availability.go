@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
@@ -42,6 +43,11 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 
 	diag := ModelAvailabilityDiagnosis{}
 	accounts = filterSimpleGroupPool(ctx, accounts)
+	var earliestRecovery time.Duration
+	// A supporting account with no persisted cooldown is waiting on a runtime
+	// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
+	// the pool-level hint must be omitted rather than inflated by a cooling peer.
+	hasUncooledCandidate := false
 	for i := range accounts {
 		diag.HasAccountsInPool = true
 		if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
@@ -49,8 +55,18 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 		}
 		if accounts[i].IsModelSupported(requestedModel) {
 			diag.HasModelSupport = true
-			return diag
+			if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
+				if earliestRecovery == 0 || remaining < earliestRecovery {
+					earliestRecovery = remaining
+				}
+			} else {
+				hasUncooledCandidate = true
+			}
 		}
 	}
+	if hasUncooledCandidate {
+		earliestRecovery = 0
+	}
+	diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
 	return diag
 }
