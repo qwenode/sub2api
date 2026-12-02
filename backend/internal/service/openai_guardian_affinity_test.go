@@ -389,7 +389,7 @@ func TestOpenAIGatewayService_PreviousResponseHonorsGroupAndRequiredPrivacy(t *t
 	}
 }
 
-func TestOpenAIGatewayService_PreviousResponseSimpleModeIgnoresGroupMembership(t *testing.T) {
+func TestOpenAIGatewayService_PreviousResponseSimpleModeEnforcesPolicy(t *testing.T) {
 	groupID := int64(3905)
 	bound := Account{
 		ID: 39051, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
@@ -428,6 +428,10 @@ func TestOpenAIGatewayService_PreviousResponseSimpleModeIgnoresGroupMembership(t
 	directSelection, err := svc.SelectAccountByPreviousResponseID(
 		context.Background(), &groupID, responseID, codexAutoReviewModel, nil, false,
 	)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Nil(t, directSelection)
+	ctx := context.WithValue(context.Background(), simpleGroupRoutingContextKey{}, simpleGroupRoutingSnapshot{groupID: groupID, policy: SimpleModeGroupRoutingPolicy{Simple: true, CrossGroupFallbackEnabled: true}})
+	directSelection, err = svc.SelectAccountByPreviousResponseID(ctx, &groupID, responseID, codexAutoReviewModel, nil, false)
 	require.NoError(t, err)
 	require.NotNil(t, directSelection)
 	require.Equal(t, bound.ID, directSelection.Account.ID)
@@ -436,7 +440,7 @@ func TestOpenAIGatewayService_PreviousResponseSimpleModeIgnoresGroupMembership(t
 	}
 
 	selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
-		context.Background(), &groupID, responseID, "", codexAutoReviewModel,
+		ctx, &groupID, responseID, "", codexAutoReviewModel,
 		nil, OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses,
 		false, false, true,
 	)

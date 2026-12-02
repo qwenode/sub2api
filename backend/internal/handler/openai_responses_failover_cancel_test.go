@@ -19,8 +19,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// openAIResponsesFailoverCancelUpstream 固定返回 HTTP 520，可在首次上游调用时
-// 触发回调（用于模拟“上游在途期间客户端断开”）。
 type openAIResponsesFailoverCancelUpstream struct {
 	service.HTTPUpstream
 	mu         sync.Mutex
@@ -53,6 +51,7 @@ func newOpenAIResponsesFailoverTestHandler(t *testing.T, upstream service.HTTPUp
 	t.Helper()
 	accounts := []service.Account{
 		{
+			GroupIDs:    []int64{3131, 3132},
 			ID:          1,
 			Name:        "responses-account-1",
 			Platform:    service.PlatformOpenAI,
@@ -64,6 +63,7 @@ func newOpenAIResponsesFailoverTestHandler(t *testing.T, upstream service.HTTPUp
 			Credentials: map[string]any{"access_token": "token-1"},
 		},
 		{
+			GroupIDs:    []int64{3131, 3132},
 			ID:          2,
 			Name:        "responses-account-2",
 			Platform:    service.PlatformOpenAI,
@@ -144,10 +144,6 @@ func newOpenAIResponsesFailoverTestContext(t *testing.T, ctx context.Context) (*
 	return c, rec
 }
 
-// TestOpenAIGatewayHandlerResponses_FailoverAbortsWhenClientDisconnected 复现
-// #4257：客户端在上游请求在途期间断开，上游随后返回可 failover 的 520。
-// 期望：不再用已取消的 context 重新选号（不触达账号 2）、不把取消误报成
-// 502 账号耗尽、请求按 499 归类。
 func TestOpenAIGatewayHandlerResponses_FailoverAbortsWhenClientDisconnected(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -166,7 +162,6 @@ func TestOpenAIGatewayHandlerResponses_FailoverAbortsWhenClientDisconnected(t *t
 	_, hasFinalUpstreamErr := c.Get(service.OpsUpstreamStatusCodeKey)
 	require.False(t, hasFinalUpstreamErr, "不应记录 failover 耗尽的上游错误终态")
 
-	// 真实发生过的 520 应保留 failover 事件（service 层在返回 failover 错误前记录）
 	rawEvents, ok := c.Get(service.OpsUpstreamErrorsKey)
 	require.True(t, ok)
 	events, ok := rawEvents.([]*service.OpsUpstreamErrorEvent)
@@ -176,9 +171,6 @@ func TestOpenAIGatewayHandlerResponses_FailoverAbortsWhenClientDisconnected(t *t
 	require.Equal(t, 520, events[0].UpstreamStatusCode)
 }
 
-// TestOpenAIGatewayHandlerResponses_FailoverContinuesForConnectedClient 回归
-// 守卫：客户端在线时 failover 行为不变——切换到账号 2，两个账号都 520 后按
-// 耗尽返回 502。
 func TestOpenAIGatewayHandlerResponses_FailoverContinuesForConnectedClient(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

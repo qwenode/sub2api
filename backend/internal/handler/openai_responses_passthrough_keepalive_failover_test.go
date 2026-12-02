@@ -2,13 +2,6 @@
 
 package handler
 
-// /v1/responses 透传账号的下游心跳换号回归。
-//
-// 透传流式路径（handleStreamingResponsePassthrough）在每次尝试进入流式循环时
-// 都会新建一个 SSE 心跳器。第一次尝试真实写出心跳后遇到可换号的 event: error，
-// 第二个账号立即以同样的错误失败，第三个账号成功：前一次尝试写出的心跳字节
-// 不能被当成语义输出，否则第二次尝试会放弃换号，把错误直接写给客户端。
-
 import (
 	"bytes"
 	"io"
@@ -59,8 +52,6 @@ func (u *openAIPassthroughKeepaliveUpstream) callIDs() []int64 {
 	return append([]int64(nil), u.calls...)
 }
 
-// openAIPassthroughKeepaliveWriter 在第一拍心跳写出时通知测试，测试据此
-// 推进上游，不依赖 sleep 时序。
 type openAIPassthroughKeepaliveWriter struct {
 	gin.ResponseWriter
 	once   sync.Once
@@ -80,7 +71,8 @@ func newOpenAIPassthroughKeepaliveHandler(t *testing.T, upstream service.HTTPUps
 	newAccount := func(id int64, priority int) service.Account {
 		return service.Account{
 			ID: id, Name: "passthrough-keepalive", Platform: service.PlatformOpenAI,
-			Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true,
+			GroupIDs: []int64{3135},
+			Type:     service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true,
 			Concurrency: 1, Priority: priority,
 			Credentials: map[string]any{"access_token": "test-token"},
 			Extra:       map[string]any{"openai_passthrough": true},

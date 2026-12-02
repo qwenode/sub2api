@@ -86,8 +86,6 @@ func TestCompositeCompatibleImagesEndToEnd(t *testing.T) {
 			price := 0.17
 			group := &service.Group{ID: groupID, Platform: service.PlatformComposite, AllowImageGeneration: scenario != "disabled", RateMultiplier: 1, ImagePrice1K: &price, ImagePrice2K: &price, ImagePrice4K: &price}
 			accounts := []service.Account{}
-			// Native accounts deliberately advertise the same model and have higher
-			// priority, proving the image capability fence controls selection.
 			for i, typ := range []string{service.AccountTypeOAuth, service.AccountTypeSetupToken, service.AccountTypeAPIKey} {
 				if scenario == "native_only" && typ == service.AccountTypeAPIKey {
 					continue
@@ -96,7 +94,7 @@ func TestCompositeCompatibleImagesEndToEnd(t *testing.T) {
 				if scenario == "restricted" && typ == service.AccountTypeAPIKey {
 					mapping = map[string]any{"gpt-image-2": "gpt-image-2"}
 				}
-				accounts = append(accounts, service.Account{ID: int64(i + 1), Platform: service.PlatformOpenAI, Type: typ, Status: service.StatusActive, Schedulable: true, Priority: i, Credentials: map[string]any{"api_key": "fixture-key", "access_token": "unused-native-token", "base_url": "https://compatible.example/v1", "model_mapping": mapping}})
+				accounts = append(accounts, service.Account{ID: int64(i + 1), Platform: service.PlatformOpenAI, Type: typ, Status: service.StatusActive, Schedulable: true, Priority: i, GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "fixture-key", "access_token": "unused-native-token", "base_url": "https://compatible.example/v1", "model_mapping": mapping}})
 			}
 			cfg := &config.Config{RunMode: config.RunModeSimple}
 			repo := compatibleImagesAccounts{accounts: accounts}

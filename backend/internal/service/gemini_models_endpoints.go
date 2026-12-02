@@ -17,17 +17,11 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 )
 
-// Gemini 分组对外提供 AI Studio 兼容协议（GET /v1beta/models、/v1beta/models/{model}），
-// 分组内的账号可以是 AI Studio 兼容上游（API Key / OAuth），也可以是 Agent Platform (Vertex)。
-// 本文件把不同账号类型的模型接口统一成 AI Studio 格式的响应。
-
-// errGeminiModelsUpstreamStatus 在 Vertex 分页读取遇到非 2xx 时中止分页，原始响应由调用方另行保存。
 var errGeminiModelsUpstreamStatus = errors.New("upstream model list returned non-2xx status")
 
-// DeclaredModelIDs 在分组内每个可调度 Gemini 账号都有生效的 model_mapping（含 Google One 的默认映射）时，
-// 返回这些映射键的并集（去重排序，通配符键原样保留）。有账号未配置映射时该账号接受任意模型，返回空，
-// 模型接口由选中账号的上游应答。
 func (s *GeminiMessagesCompatService) DeclaredModelIDs(ctx context.Context, groupID *int64) ([]string, error) {
+	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID)
+	ctx = withSimpleGroupModelScope(ctx)
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformGemini, true)
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
@@ -53,8 +47,6 @@ func (s *GeminiMessagesCompatService) DeclaredModelIDs(ctx context.Context, grou
 	return models, nil
 }
 
-// DeclaredModelsCover 判断声明的模型中是否有条目覆盖 model：键末尾的 * 按前缀匹配，
-// 模型别名按请求路径查映射时的规则归一后再比较。
 func DeclaredModelsCover(declared []string, model string) bool {
 	normalized := normalizeRequestedModelForLookup(PlatformGemini, model)
 	for _, pattern := range declared {
@@ -65,31 +57,36 @@ func DeclaredModelsCover(declared []string, model string) bool {
 	return false
 }
 
-// SelectAccountForModelsEndpoints 为模型列表与模型详情接口选择账号。
-//
-// 优先级：
-//  1. 配置了 api_key 的 API Key 账号
-//  2. 不带 project_id 的 OAuth 账号（AI Studio OAuth）
-//  3. 显式标记为 ai_studio 的 OAuth 账号
-//  4. Code Assist OAuth 账号（令牌常缺 AI Studio 权限范围，多半退回内置列表）
-//  5. 其余类型的账号
-//  6. Vertex 服务账号（服务账号 JSON 认证，读取 Google 发布方模型列表）
-//  7. Vertex API Key 账号（列表接口不接受 API Key，只能返回内置列表）
-//
-// Vertex 账号排在所有 AI Studio 兼容账号之后，混合分组始终由 AI Studio 兼容账号应答。
-// 同级账号按 priority、最近使用时间挑选。DeclaredModelIDs 非空时模型接口按声明的模型应答，不经过选号。
 func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx context.Context, groupID *int64) (*Account, error) {
+	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID)
+	result, err := selectSimpleGroupResult(ctx, s.accountRepo, nil, func(poolCtx context.Context, excluded map[int64]struct{}) (*AccountSelectionResult, error) {
+		account, err := s.selectAccountForModelsEndpointsInGroupPool(poolCtx, groupID, excluded)
+		if err != nil {
+			return nil, err
+		}
+		return &AccountSelectionResult{Account: account, Acquired: true}, nil
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return result.Account, nil
+}
+
+func (s *GeminiMessagesCompatService) selectAccountForModelsEndpointsInGroupPool(ctx context.Context, groupID *int64, excluded map[int64]struct{}) (*Account, error) {
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformGemini, true)
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
 	if len(accounts) == 0 {
-		return nil, errors.New("no available Gemini accounts")
+		return nil, fmt.Errorf("%w: no available Gemini accounts", ErrNoAvailableAccounts)
 	}
 
 	var selected *Account
 	for i := range accounts {
 		acc := &accounts[i]
+		if _, skip := excluded[acc.ID]; skip {
+			continue
+		}
 		if selected == nil {
 			selected = acc
 			continue
@@ -111,7 +108,6 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx contex
 			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 				selected = acc
 			case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-				// keep selected
 			case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
 				if acc.Type == AccountTypeOAuth && selected.Type != AccountTypeOAuth {
 					selected = acc
@@ -125,12 +121,11 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx contex
 	}
 
 	if selected == nil {
-		return nil, errors.New("no available Gemini accounts")
+		return nil, fmt.Errorf("%w: no available Gemini accounts", ErrNoAvailableAccounts)
 	}
 	return s.hydrateSelectedAccount(ctx, selected)
 }
 
-// modelsEndpointAccountRank 返回账号在模型接口选号中的优先级，数值越小越优先，顺序见 SelectAccountForModelsEndpoints。
 func modelsEndpointAccountRank(a *Account) int {
 	if a == nil {
 		return 999
@@ -159,9 +154,6 @@ func modelsEndpointAccountRank(a *Account) int {
 	}
 }
 
-// ForwardListModels 读取账号上游的模型列表，返回 AI Studio 格式的响应（GET /v1beta/models）。
-// AI Studio 兼容账号原样返回上游响应；Vertex 服务账号读取 Google 发布方模型列表后转换格式，
-// 上游非 2xx 时原样返回该响应；Vertex API Key 账号返回内置列表。
 func (s *GeminiMessagesCompatService) ForwardListModels(ctx context.Context, account *Account) (*UpstreamHTTPResult, error) {
 	if account == nil {
 		return nil, errors.New("account is nil")
@@ -187,9 +179,6 @@ func (s *GeminiMessagesCompatService) ForwardListModels(ctx context.Context, acc
 	return geminiModelsJSONResult(http.StatusOK, gemini.ModelsListResponse{Models: models})
 }
 
-// ForwardGetModel 读取账号上游的单个模型信息，返回 AI Studio 格式的响应（GET /v1beta/models/{model}）。
-// Vertex 服务账号在该模型生成请求所用区域的模型列表中查找，找不到时返回 404；该区域为多区域（us/eu）时
-// 查 global 列表，多区域可用性以 vertexModelLocations 为准。Vertex API Key 账号返回内置信息。
 func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, account *Account, model string) (*UpstreamHTTPResult, error) {
 	if account == nil {
 		return nil, errors.New("account is nil")
@@ -224,8 +213,6 @@ func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, accou
 	})
 }
 
-// forwardGeminiModelsGET 向 AI Studio 兼容上游转发模型接口的 GET 请求。
-// path 会被直接拼到上游 base URL 后面，因此按路径护栏逐片段校验，见 upstream_path_guard.go。
 func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context, account *Account, path string) (*UpstreamHTTPResult, error) {
 	sanitizedPath, ok := sanitizedUpstreamPathSuffix(path)
 	if !ok || sanitizedPath == "" {
@@ -267,8 +254,6 @@ func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context
 	return s.doGeminiModelsGET(req, account)
 }
 
-// listVertexGeminiModels 读取 Vertex 服务账号在指定区域可用的 Gemini 模型。
-// 上游返回非 2xx 时 failure 为该页的原始响应，modelIDs 与 err 均为空。
 func (s *GeminiMessagesCompatService) listVertexGeminiModels(ctx context.Context, account *Account, location string) (modelIDs []string, failure *UpstreamHTTPResult, err error) {
 	if s.tokenProvider == nil {
 		return nil, nil, errors.New("gemini token provider not configured")
@@ -305,7 +290,6 @@ func (s *GeminiMessagesCompatService) listVertexGeminiModels(ctx context.Context
 	return modelIDs, nil, nil
 }
 
-// doGeminiModelsGET 发送模型接口请求并读取响应。响应体上限取 gateway.models_list_read_max_bytes，超出时报错；响应头按配置过滤。
 func (s *GeminiMessagesCompatService) doGeminiModelsGET(req *http.Request, account *Account) (*UpstreamHTTPResult, error) {
 	var proxyURL string
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -335,7 +319,6 @@ func (s *GeminiMessagesCompatService) doGeminiModelsGET(req *http.Request, accou
 	}, nil
 }
 
-// geminiModelsJSONResult 把网关生成的模型接口响应包装成 UpstreamHTTPResult，交给 handler 统一写出。
 func geminiModelsJSONResult(status int, payload any) (*UpstreamHTTPResult, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {

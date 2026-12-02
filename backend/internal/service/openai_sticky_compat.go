@@ -29,8 +29,6 @@ func openAIStickyCompatStats() (legacyReadFallbackTotal, legacyReadFallbackHit, 
 		openAIStickyLegacyDualWriteTotal.Load()
 }
 
-// DeriveSessionHashFromSeed computes the current-format sticky-session hash
-// from an arbitrary seed string.
 func DeriveSessionHashFromSeed(seed string) string {
 	currentHash, _ := deriveOpenAISessionHashes(seed)
 	return currentHash
@@ -130,6 +128,7 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 	}
 
 	accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), primaryKey)
+	recordSimpleGroupSelectionError(ctx, err)
 	if err == nil && accountID > 0 {
 		return accountID, nil
 	}
@@ -144,6 +143,7 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 
 	openAIStickyLegacyReadFallbackTotal.Add(1)
 	legacyAccountID, legacyErr := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), legacyKey)
+	recordSimpleGroupSelectionError(ctx, legacyErr)
 	if legacyErr == nil && legacyAccountID > 0 {
 		openAIStickyLegacyReadFallbackHit.Add(1)
 		return legacyAccountID, nil
@@ -152,6 +152,9 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 }
 
 func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
+	if simpleGroupProbe(ctx) {
+		return nil
+	}
 	if s == nil || s.cache == nil || accountID <= 0 {
 		return nil
 	}
@@ -179,6 +182,9 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 }
 
 func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, groupID *int64, sessionHash string, ttl time.Duration) error {
+	if simpleGroupProbe(ctx) {
+		return nil
+	}
 	if s == nil || s.cache == nil {
 		return nil
 	}
@@ -200,6 +206,9 @@ func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, grou
 }
 
 func (s *OpenAIGatewayService) deleteStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string) error {
+	if simpleGroupProbe(ctx) {
+		return nil
+	}
 	if s == nil || s.cache == nil {
 		return nil
 	}

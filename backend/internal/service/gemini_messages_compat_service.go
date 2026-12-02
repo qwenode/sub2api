@@ -35,28 +35,21 @@ import (
 const geminiStickySessionTTL = time.Hour
 
 const (
-	// 未注入配置时的同账号重试次数，与 gateway.max_same_account_retries_gemini 默认值一致
 	geminiDefaultSameAccountRetries = 4
 	geminiRetryBaseDelay            = 1 * time.Second
 	geminiRetryMaxDelay             = 16 * time.Second
 )
 
 const (
-	// google.rpc.RetryInfo 的标准 @type（Vertex AI 429 响应携带，retryDelay 形如 "39s"）
-	geminiRetryInfoTypeURL = "type.googleapis.com/google.rpc.RetryInfo"
-	// RetryInfo.retryDelay 的上限，防止异常值导致账号长时间不可用
-	geminiRetryInfoMaxDelay = 15 * time.Minute
-	// Vertex（service_account）账号自身的 429（按量付费的项目配额、预留吞吐超额等）无法解析重置时间时的兜底冷却：
-	// 这类限速是短窗口 RPM/TPM，没有每日配额，不适用 PST 午夜重置；共享容量不足的 429 不冷却
+	geminiRetryInfoTypeURL       = "type.googleapis.com/google.rpc.RetryInfo"
+	geminiRetryInfoMaxDelay      = 15 * time.Minute
 	geminiVertexFallbackCooldown = time.Minute
 )
 
-// Gemini tool calling now requires `thoughtSignature` in parts that include `functionCall`.
-// Many clients don't send it; we inject a known dummy signature to satisfy the validator.
-// Ref: https://ai.google.dev/gemini-api/docs/thought-signatures
 const geminiDummyThoughtSignature = "skip_thought_signature_validator"
 
 type GeminiMessagesCompatService struct {
+	settingService            *SettingService
 	accountRepo               AccountRepository
 	groupRepo                 GroupRepository
 	cache                     GatewayCache
@@ -91,8 +84,10 @@ func NewGeminiMessagesCompatService(
 	httpUpstream HTTPUpstream,
 	antigravityGatewayService *AntigravityGatewayService,
 	cfg *config.Config,
+	settingService *SettingService,
 ) *GeminiMessagesCompatService {
 	return &GeminiMessagesCompatService{
+		settingService:            settingService,
 		accountRepo:               accountRepo,
 		groupRepo:                 groupRepo,
 		cache:                     cache,
@@ -106,7 +101,6 @@ func NewGeminiMessagesCompatService(
 	}
 }
 
-// GetTokenProvider returns the token provider for OAuth accounts
 func (s *GeminiMessagesCompatService) GetTokenProvider() *GeminiTokenProvider {
 	return s.tokenProvider
 }
@@ -116,8 +110,29 @@ func (s *GeminiMessagesCompatService) SelectAccountForModel(ctx context.Context,
 }
 
 func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
-	// 1. 确定目标平台和调度模式
-	// Determine target platform and scheduling mode
+	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID)
+	result, err := selectSimpleGroupResult(ctx, s.accountRepo, excludedIDs, func(poolCtx context.Context, excluded map[int64]struct{}) (*AccountSelectionResult, error) {
+		account, err := s.selectAccountForModelInGroupPool(poolCtx, groupID, sessionHash, requestedModel, excluded)
+		if err != nil {
+			return nil, err
+		}
+		return &AccountSelectionResult{Account: account, Acquired: true}, nil
+	}, func(poolCtx context.Context, selection *AccountSelectionResult) bool {
+		if !s.isModelSupportedByAccount(selection.Account, requestedModel) && requestedModel != "" {
+			return false
+		}
+		if sessionHash != "" && s.cache != nil {
+			_ = s.cache.SetSessionAccountID(poolCtx, derefGroupID(groupID), "gemini:"+sessionHash, selection.Account.ID, geminiStickySessionTTL)
+		}
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result.Account, nil
+}
+
+func (s *GeminiMessagesCompatService) selectAccountForModelInGroupPool(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
 	platform, useMixedScheduling, hasForcePlatform, err := s.resolvePlatformAndSchedulingMode(ctx, groupID)
 	if err != nil {
 		return nil, err
@@ -125,60 +140,44 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 
 	cacheKey := "gemini:" + sessionHash
 
-	// 2. 尝试粘性会话命中
-	// Try sticky session hit
 	if account := s.tryStickySessionHit(ctx, groupID, sessionHash, cacheKey, requestedModel, excludedIDs, platform, useMixedScheduling); account != nil {
 		return account, nil
 	}
 
-	// 3. 查询可调度账户（强制平台模式：优先按分组查找，找不到再查全部）
-	// Query schedulable accounts (force platform mode: try group first, fallback to all)
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, platform, hasForcePlatform)
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
-	// 强制平台模式下，分组中找不到账户时回退查询全部
-	if len(accounts) == 0 && groupID != nil && hasForcePlatform {
+	if len(accounts) == 0 && groupID != nil && hasForcePlatform && (s.cfg == nil || s.cfg.RunMode != config.RunModeSimple) {
 		accounts, err = s.listSchedulableAccountsOnce(ctx, nil, platform, hasForcePlatform)
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}
 	}
 
-	// 4. 按优先级 + LRU 选择最佳账号
-	// Select best account by priority + LRU
 	selected := s.selectBestGeminiAccount(ctx, accounts, requestedModel, excludedIDs, platform, useMixedScheduling)
 
 	if selected == nil {
 		if requestedModel != "" {
-			return nil, fmt.Errorf("no available Gemini accounts supporting model: %s", requestedModel)
+			return nil, fmt.Errorf("%w: no available Gemini accounts supporting model: %s", ErrNoAvailableAccounts, requestedModel)
 		}
-		return nil, errors.New("no available Gemini accounts")
+		return nil, fmt.Errorf("%w: no available Gemini accounts", ErrNoAvailableAccounts)
 	}
 
-	// 5. 设置粘性会话绑定
-	// Set sticky session binding
-	if sessionHash != "" {
+	if sessionHash != "" && s.cache != nil && !simpleGroupProbe(ctx) {
 		_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), cacheKey, selected.ID, geminiStickySessionTTL)
 	}
 
 	return s.hydrateSelectedAccount(ctx, selected)
 }
 
-// resolvePlatformAndSchedulingMode 解析目标平台和调度模式。
-// 返回：平台名称、是否使用混合调度、是否强制平台、错误。
-//
-// resolvePlatformAndSchedulingMode resolves target platform and scheduling mode.
-// Returns: platform name, whether to use mixed scheduling, whether force platform, error.
 func (s *GeminiMessagesCompatService) resolvePlatformAndSchedulingMode(ctx context.Context, groupID *int64) (platform string, useMixedScheduling bool, hasForcePlatform bool, err error) {
-	// 优先检查 context 中的强制平台（/antigravity 路由）
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
 	if hasForcePlatform && forcePlatform != "" {
 		return forcePlatform, false, true, nil
 	}
 
 	if groupID != nil {
-		// 根据分组 platform 决定查询哪种账号
 		var group *Group
 		if ctxGroup, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(ctxGroup) && ctxGroup.ID == *groupID {
 			group = ctxGroup
@@ -188,19 +187,12 @@ func (s *GeminiMessagesCompatService) resolvePlatformAndSchedulingMode(ctx conte
 				return "", false, false, fmt.Errorf("get group failed: %w", err)
 			}
 		}
-		// gemini 分组支持混合调度（包含启用了 mixed_scheduling 的 antigravity 账户）
 		return group.Platform, group.Platform == PlatformGemini, false, nil
 	}
 
-	// 无分组时只使用原生 gemini 平台
 	return PlatformGemini, true, false, nil
 }
 
-// tryStickySessionHit 尝试从粘性会话获取账号。
-// 如果命中且账号可用则返回账号；如果账号不可用则清理会话并返回 nil。
-//
-// tryStickySessionHit attempts to get account from sticky session.
-// Returns account if hit and usable; clears session and returns nil if account unavailable.
 func (s *GeminiMessagesCompatService) tryStickySessionHit(
 	ctx context.Context,
 	groupID *int64,
@@ -209,11 +201,11 @@ func (s *GeminiMessagesCompatService) tryStickySessionHit(
 	platform string,
 	useMixedScheduling bool,
 ) *Account {
-	if sessionHash == "" {
+	if sessionHash == "" || s.cache == nil {
 		return nil
 	}
 
-	accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
+	accountID, err := selectionStickyAccountID(ctx, s.cache, derefGroupID(groupID), cacheKey)
 	if err != nil || accountID <= 0 {
 		return nil
 	}
@@ -223,34 +215,31 @@ func (s *GeminiMessagesCompatService) tryStickySessionHit(
 	}
 
 	account, err := s.getSchedulableAccount(ctx, accountID)
+	recordSimpleGroupSelectionError(ctx, err)
 	if err != nil {
 		return nil
 	}
-
-	// 检查账号是否需要清理粘性会话
-	// Check if sticky session should be cleared
-	if shouldClearStickySession(account, requestedModel) {
-		_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
+	if !SimpleGroupAccountAllowed(ctx, account) {
 		return nil
 	}
 
-	// 验证账号是否可用于当前请求
-	// Verify account is usable for current request
+	if shouldClearStickySession(account, requestedModel) {
+		if !simpleGroupProbe(ctx) {
+			_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
+		}
+		return nil
+	}
+
 	if !s.isAccountUsableForRequest(ctx, account, requestedModel, platform, useMixedScheduling) {
 		return nil
 	}
 
-	// 刷新会话 TTL 并返回账号
-	// Refresh session TTL and return account
-	_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), cacheKey, geminiStickySessionTTL)
+	if !simpleGroupProbe(ctx) {
+		_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), cacheKey, geminiStickySessionTTL)
+	}
 	return account
 }
 
-// isAccountUsableForRequest 检查账号是否可用于当前请求。
-// 验证：模型调度、模型支持、平台匹配、速率限制预检。
-//
-// isAccountUsableForRequest checks if account is usable for current request.
-// Validates: model scheduling, model support, platform matching, rate limit precheck.
 func (s *GeminiMessagesCompatService) isAccountUsableForRequest(
 	ctx context.Context,
 	account *Account,
@@ -267,26 +256,18 @@ func (s *GeminiMessagesCompatService) isAccountUsableForRequestWithPrecheck(
 	useMixedScheduling bool,
 	precheckResult map[int64]bool,
 ) bool {
-	// 检查模型调度能力
-	// Check model scheduling capability
 	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) {
 		return false
 	}
 
-	// 检查模型支持
-	// Check model support
 	if requestedModel != "" && !s.isModelSupportedByAccount(account, requestedModel) {
 		return false
 	}
 
-	// 检查平台匹配
-	// Check platform matching
 	if !s.isAccountValidForPlatform(account, platform, useMixedScheduling) {
 		return false
 	}
 
-	// 速率限制预检
-	// Rate limit precheck
 	if !s.passesRateLimitPreCheckWithCache(ctx, account, requestedModel, precheckResult) {
 		return false
 	}
@@ -294,11 +275,6 @@ func (s *GeminiMessagesCompatService) isAccountUsableForRequestWithPrecheck(
 	return true
 }
 
-// isAccountValidForPlatform 检查账号是否匹配目标平台。
-// 原生平台直接匹配；混合调度模式下 antigravity 需要启用 mixed_scheduling。
-//
-// isAccountValidForPlatform checks if account matches target platform.
-// Native platform matches directly; mixed scheduling mode requires antigravity to enable mixed_scheduling.
 func (s *GeminiMessagesCompatService) isAccountValidForPlatform(account *Account, platform string, useMixedScheduling bool) bool {
 	if account.Platform == platform {
 		return true
@@ -327,11 +303,6 @@ func (s *GeminiMessagesCompatService) passesRateLimitPreCheckWithCache(ctx conte
 	return ok
 }
 
-// selectBestGeminiAccount 从候选账号中选择最佳账号（优先级 + LRU + OAuth 优先）。
-// 返回 nil 表示无可用账号。
-//
-// selectBestGeminiAccount selects best account from candidates (priority + LRU + OAuth preferred).
-// Returns nil if no available account.
 func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 	ctx context.Context,
 	accounts []Account,
@@ -346,17 +317,14 @@ func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 	for i := range accounts {
 		acc := &accounts[i]
 
-		// 跳过被排除的账号
 		if _, excluded := excludedIDs[acc.ID]; excluded {
 			continue
 		}
 
-		// 检查账号是否可用于当前请求
 		if !s.isAccountUsableForRequestWithPrecheck(ctx, acc, requestedModel, platform, useMixedScheduling, precheckResult) {
 			continue
 		}
 
-		// 选择最佳账号
 		if selected == nil {
 			selected = acc
 			continue
@@ -387,13 +355,7 @@ func (s *GeminiMessagesCompatService) buildPreCheckUsageResultMap(ctx context.Co
 	return result
 }
 
-// isBetterGeminiAccount 判断 candidate 是否比 current 更优。
-// 规则：优先级更高（数值更小）优先；同优先级时，未使用过的优先（OAuth > 非 OAuth），其次是最久未使用的。
-//
-// isBetterGeminiAccount checks if candidate is better than current.
-// Rules: higher priority (lower value) wins; same priority: never used (OAuth > non-OAuth) > least recently used.
 func (s *GeminiMessagesCompatService) isBetterGeminiAccount(candidate, current *Account) bool {
-	// 优先级更高（数值更小）
 	if candidate.Priority < current.Priority {
 		return true
 	}
@@ -401,24 +363,18 @@ func (s *GeminiMessagesCompatService) isBetterGeminiAccount(candidate, current *
 		return false
 	}
 
-	// 同优先级，比较最后使用时间
 	switch {
 	case candidate.LastUsedAt == nil && current.LastUsedAt != nil:
-		// candidate 从未使用，优先
 		return true
 	case candidate.LastUsedAt != nil && current.LastUsedAt == nil:
-		// current 从未使用，保持
 		return false
 	case candidate.LastUsedAt == nil && current.LastUsedAt == nil:
-		// 都未使用，优先选择 OAuth 账号（更兼容 Code Assist 流程）
 		return candidate.Type == AccountTypeOAuth && current.Type != AccountTypeOAuth
 	default:
-		// 都使用过，选择最久未使用的
 		return candidate.LastUsedAt.Before(*current.LastUsedAt)
 	}
 }
 
-// isModelSupportedByAccount 根据账户平台检查模型支持
 func (s *GeminiMessagesCompatService) isModelSupportedByAccount(account *Account, requestedModel string) bool {
 	if account.Platform == PlatformAntigravity {
 		if strings.TrimSpace(requestedModel) == "" {
@@ -429,7 +385,6 @@ func (s *GeminiMessagesCompatService) isModelSupportedByAccount(account *Account
 	return account.IsModelSupported(requestedModel)
 }
 
-// GetAntigravityGatewayService 返回 AntigravityGatewayService
 func (s *GeminiMessagesCompatService) GetAntigravityGatewayService() *AntigravityGatewayService {
 	return s.antigravityGatewayService
 }
@@ -456,6 +411,12 @@ func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context
 }
 
 func (s *GeminiMessagesCompatService) listSchedulableAccountsOnce(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, error) {
+	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID)
+	accounts, err := s.listSchedulableAccountsUnfiltered(ctx, groupID, platform, hasForcePlatform)
+	return filterSimpleGroupPool(ctx, accounts), err
+}
+
+func (s *GeminiMessagesCompatService) listSchedulableAccountsUnfiltered(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, error) {
 	if s.schedulerSnapshot != nil {
 		accounts, _, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
 		return accounts, err
@@ -467,11 +428,11 @@ func (s *GeminiMessagesCompatService) listSchedulableAccountsOnce(ctx context.Co
 		queryPlatforms = []string{platform, PlatformAntigravity}
 	}
 
-	if groupID != nil {
-		return s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, *groupID, queryPlatforms)
-	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		return s.accountRepo.ListSchedulableByPlatforms(ctx, queryPlatforms)
+	}
+	if groupID != nil {
+		return s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, *groupID, queryPlatforms)
 	}
 	return s.accountRepo.ListSchedulableUngroupedByPlatforms(ctx, queryPlatforms)
 }
@@ -495,9 +456,8 @@ func (s *GeminiMessagesCompatService) validateUpstreamBaseURL(raw string) (strin
 	return normalized, nil
 }
 
-// AntigravityGeminiModelIDs returns the effective Gemini mappings of schedulable
-// Antigravity accounts. Mixed routes must additionally respect the account opt-in.
 func (s *GeminiMessagesCompatService) AntigravityGeminiModelIDs(ctx context.Context, groupID *int64, requireMixed bool) ([]string, error) {
+	ctx = withSimpleGroupModelScope(ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID))
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformAntigravity, false)
 	if err != nil {
 		return nil, err
@@ -521,7 +481,6 @@ func (s *GeminiMessagesCompatService) AntigravityGeminiModelIDs(ctx context.Cont
 	return models, nil
 }
 
-// HasAntigravityAccounts 检查是否有可用的 antigravity 账户
 func (s *GeminiMessagesCompatService) HasAntigravityAccounts(ctx context.Context, groupID *int64) (bool, error) {
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformAntigravity, false)
 	if err != nil {
@@ -573,7 +532,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	var buildReq func(ctx context.Context) (*http.Request, string, error)
 	useUpstreamStream := req.Stream
 	if account.Type == AccountTypeOAuth && !req.Stream && strings.TrimSpace(account.GetCredential("project_id")) != "" {
-		// Code Assist's non-streaming generateContent may return no content; use streaming upstream and aggregate.
 		useUpstreamStream = true
 	}
 
@@ -628,11 +586,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				action = "streamGenerateContent"
 			}
 
-			// Two modes for OAuth:
-			// 1. With project_id -> Code Assist API (wrapped request)
-			// 2. Without project_id -> AI Studio API (direct OAuth, like API key but with Bearer token)
 			if projectID != "" {
-				// Mode 1: Code Assist API
 				baseURL, err := s.validateUpstreamBaseURL(geminicli.GeminiCliBaseURL)
 				if err != nil {
 					return nil, "", err
@@ -662,7 +616,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				upstreamReq.Header.Set("User-Agent", geminicli.GeminiCLIUserAgent)
 				return upstreamReq, "x-request-id", nil
 			} else {
-				// Mode 2: AI Studio API with OAuth (like API key mode, but using Bearer token)
 				baseURL := account.GetGeminiBaseURL(geminicli.AIStudioBaseURL)
 				normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
 				if err != nil {
@@ -715,11 +668,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	}
 
 	var resp *http.Response
-	// checkedPolicy 是循环内对当前 resp 的错误策略检查结果，未检查时为 nil。
 	var checkedPolicy *ErrorPolicyResult
 	signatureRetryStage := 0
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
-	// 签名降级重发不占用同号重试次数：每进入一个降级阶段，循环上限随之顺延一次。
 	for attempt := 1; attempt <= maxAttempts+signatureRetryStage; attempt++ {
 		checkedPolicy = nil
 		upstreamReq, idHeader, err := buildReq(ctx)
@@ -730,7 +681,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			if failoverErr := s.handleVertexServiceAccountNotFound(ctx, c, account, err); failoverErr != nil {
 				return nil, failoverErr
 			}
-			// Local build error: don't retry.
 			if strings.Contains(err.Error(), "missing project_id") {
 				return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			}
@@ -743,8 +693,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
 
-		// Special-case: signature/thought_signature validation errors are not transient, but may be fixed by
-		// downgrading Claude thinking/tool history to plain text (conservative two-stage retry).
 		if resp.StatusCode == http.StatusBadRequest && signatureRetryStage < 2 {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
@@ -779,19 +727,13 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 
 				var strippedClaudeBody []byte
 				stageName := ""
-				// 降级函数会把思考块改写成正文，Gemini 侧先删掉历史思考块再降级。
 				retrySourceBody := dropClaudeHistoryThinkingBlocks(originalClaudeBody)
-				// 路径说明：本处上游是 Gemini，但被剥离的 body 是 Anthropic 格式。传 originalModel
-				// （客户端原 Anthropic model）而非 mappedModel（上游 Gemini model），让剥离逻辑按
-				// 客户端请求的 Anthropic 子协议族判定（详见 ResolveThinkingProtocol 文档）。
 				switch signatureRetryStage {
 				case 0:
-					// Stage 1: disable thinking + thinking->text
 					strippedClaudeBody = FilterThinkingBlocksForRetry(retrySourceBody, originalModel)
 					stageName = "thinking-only"
 					signatureRetryStage = 1
 				default:
-					// Stage 2: additionally downgrade tool_use/tool_result blocks to text
 					strippedClaudeBody = FilterSignatureSensitiveBlocksForRetry(retrySourceBody, originalModel)
 					stageName = "thinking+tools"
 					signatureRetryStage = 2
@@ -799,14 +741,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				retryGeminiReq, txErr := convertClaudeMessagesToGeminiGenerateContent(strippedClaudeBody, mappedModel)
 				if txErr == nil {
 					logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: detected signature-related 400, retrying with downgraded Claude blocks (%s)", account.ID, stageName)
-					// 降级只改写历史块，思考参数沿用客户端原始请求。
 					geminiReq = applyGeminiCompatThinkingConfig(retryGeminiReq, originalClaudeBody, mappedModel, includeThoughts)
 					sleepGeminiBackoff(1)
 					continue
 				}
 			}
 
-			// Restore body for downstream error handling.
 			resp = &http.Response{
 				StatusCode: http.StatusBadRequest,
 				Header:     resp.Header.Clone(),
@@ -815,7 +755,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			break
 		}
 
-		// 错误策略优先：匹配则跳过重试直接处理。
 		checked, rebuilt := s.checkErrorPolicyInLoop(ctx, account, resp, mappedModel)
 		resp = rebuilt
 		checkedPolicy = checked
@@ -826,7 +765,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		if resp.StatusCode >= 400 && s.shouldRetryGeminiUpstreamError(account, resp.StatusCode) {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
-			// Don't treat insufficient-scope as transient.
 			if resp.StatusCode == 403 && isGeminiInsufficientScope(resp.Header, respBody) {
 				resp = &http.Response{
 					StatusCode: resp.StatusCode,
@@ -836,7 +774,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				break
 			}
 			if resp.StatusCode == 429 {
-				// Apply account-scoped 429 handling early so concurrent requests avoid a rate-limited account.
 				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			}
 			retryAttempt := attempt - signatureRetryStage
@@ -872,7 +809,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				sleepGeminiBackoff(retryAttempt)
 				continue
 			}
-			// Final attempt: surface the upstream error body (mapped below) instead of a generic retry error.
 			resp = &http.Response{
 				StatusCode: resp.StatusCode,
 				Header:     resp.Header.Clone(),
@@ -887,7 +823,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
-		// 统一错误策略：自定义错误码 + 临时不可调度
 		if s.rateLimitService != nil {
 			policy := s.finalErrorPolicy(ctx, account, resp.StatusCode, respBody, mappedModel, checkedPolicy)
 			switch policy {
@@ -904,7 +839,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 						_ = s.writeClaudeError(c, http.StatusInternalServerError, "api_error", geminiCustomCodeSkippedClientMessage)
 					})
 				}
-				// 池模式：客户端写出与 ErrorPolicyNone 相同（按上游真实状态码映射），仅跳过账号状态标记。
 				return nil, s.writeGeminiMappedError(c, account, resp.StatusCode, upstreamReqID, respBody)
 			case ErrorPolicyMatched, ErrorPolicyTempUnscheduled:
 				if policy == ErrorPolicyMatched {
@@ -940,9 +874,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			}
 		}
 
-		// ErrorPolicyNone → 原有逻辑
 		s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-		// 精确匹配服务端配置类 400 错误，触发 failover + 临时封禁
 		if resp.StatusCode == http.StatusBadRequest {
 			msg400 := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 			if isGoogleProjectConfigError(msg400) {
@@ -1055,11 +987,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 	}
 
-	// 图片生成计费
 	imageInputSize := s.extractImageInputSize(body)
 	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
-	// 客户端在收到结束分片前断开时只计已送达的图片：Claude 兼容流不向客户端转发图片。
 	if clientDisconnect && !streamFinished {
 		imageCount = 0
 	}
@@ -1108,20 +1038,16 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, "Request body is empty")
 	}
 
-	// 过滤掉 parts 为空的消息（Gemini API 不接受空 parts）
 	if filteredBody, err := filterEmptyPartsFromGeminiRequest(body); err == nil {
 		body = filteredBody
 	}
 
 	switch action {
 	case "generateContent", "streamGenerateContent", "countTokens":
-		// ok
 	default:
 		return nil, s.writeGoogleError(c, http.StatusNotFound, "Unsupported action: "+action)
 	}
 
-	// Some Gemini upstreams validate tool call parts strictly; ensure any `functionCall` part includes a
-	// `thoughtSignature` to avoid frequent INVALID_ARGUMENT 400s.
 	body = ensureGeminiFunctionCallThoughtSignatures(body)
 
 	mappedModel := originalModel
@@ -1140,7 +1066,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	useUpstreamStream := stream
 	upstreamAction := action
 	if account.Type == AccountTypeOAuth && !stream && action == "generateContent" && strings.TrimSpace(account.GetCredential("project_id")) != "" {
-		// Code Assist's non-streaming generateContent may return no content; use streaming upstream and aggregate.
 		useUpstreamStream = true
 		upstreamAction = "streamGenerateContent"
 	}
@@ -1148,7 +1073,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 	var requestIDHeader string
 	var buildReq func(ctx context.Context) (*http.Request, string, error)
-	// cachedContentLocation 是 Vertex 账号请求引用的显式缓存所在区域，未引用时为空。
 	var cachedContentLocation string
 
 	switch account.Type {
@@ -1192,11 +1116,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 			projectID := strings.TrimSpace(account.GetCredential("project_id"))
 
-			// Two modes for OAuth:
-			// 1. With project_id -> Code Assist API (wrapped request)
-			// 2. Without project_id -> AI Studio API (direct OAuth, like API key but with Bearer token)
 			if projectID != "" && !forceAIStudio {
-				// Mode 1: Code Assist API
 				baseURL, err := s.validateUpstreamBaseURL(geminicli.GeminiCliBaseURL)
 				if err != nil {
 					return nil, "", err
@@ -1226,7 +1146,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				upstreamReq.Header.Set("User-Agent", geminicli.GeminiCLIUserAgent)
 				return upstreamReq, "x-request-id", nil
 			} else {
-				// Mode 2: AI Studio API with OAuth (like API key mode, but using Bearer token)
 				baseURL := account.GetGeminiBaseURL(geminicli.AIStudioBaseURL)
 				normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
 				if err != nil {
@@ -1274,7 +1193,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	}
 
 	var resp *http.Response
-	// checkedPolicy 是循环内对当前 resp 的错误策略检查结果，未检查时为 nil。
 	var checkedPolicy *ErrorPolicyResult
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -1287,7 +1205,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			if failoverErr := s.handleVertexServiceAccountNotFound(ctx, c, account, err); failoverErr != nil {
 				return nil, failoverErr
 			}
-			// Local build error: don't retry.
 			if strings.Contains(err.Error(), "missing project_id") {
 				return nil, s.writeGoogleError(c, http.StatusBadRequest, err.Error())
 			}
@@ -1298,7 +1215,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
-			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
 			var failoverErr *UpstreamFailoverError
 			if action == "countTokens" && errors.As(transportErr, &failoverErr) {
 				estimated := estimateGeminiCountTokens(body)
@@ -1316,8 +1232,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			return nil, transportErr
 		}
 
-		// 引用缓存不存在、上游网关持有缓存的账号不可用先于错误策略识别：错误策略会写临时不可调度，
-		// 重试与换号也无法恢复。
 		if passthrough, rebuilt := s.cachedContentPassthroughInLoop(ctx, account, resp); passthrough {
 			resp = rebuilt
 			break
@@ -1325,7 +1239,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			resp = rebuilt
 		}
 
-		// 错误策略优先：匹配则跳过重试直接处理。
 		checked, rebuilt := s.checkErrorPolicyInLoop(ctx, account, resp, mappedModel)
 		resp = rebuilt
 		checkedPolicy = checked
@@ -1336,7 +1249,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if resp.StatusCode >= 400 && s.shouldRetryGeminiUpstreamError(account, resp.StatusCode) {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
-			// Don't treat insufficient-scope as transient.
 			if resp.StatusCode == 403 && isGeminiInsufficientScope(resp.Header, respBody) {
 				resp = &http.Response{
 					StatusCode: resp.StatusCode,
@@ -1393,7 +1305,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 					FirstTokenMs:  nil,
 				}, nil
 			}
-			// Final attempt: surface the upstream error body (passed through below) instead of a generic retry error.
 			resp = &http.Response{
 				StatusCode: resp.StatusCode,
 				Header:     resp.Header.Clone(),
@@ -1418,17 +1329,12 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
-		// 引用缓存不存在是请求问题：统一返回 403，不改账号状态、不换号。
 		if isGeminiCachedContentNotFound(resp.StatusCode, respBody) {
 			return nil, s.writeGeminiCachedContentNotFound(c, account, resp, respBody, requestID, isOAuth)
 		}
-		// 上游网关的限流 / 不可用只针对其持有缓存的账号：不改本账号状态，按池模式配置同账号重试，用尽后透传。
 		if isGeminiBoundCacheUpstreamPassthrough(ctx, account, resp.StatusCode) {
 			return nil, s.boundCacheUpstreamPassthroughError(c, account, resp.StatusCode, respBody, requestID)
 		}
-		// Best-effort fallback for OAuth tokens missing AI Studio scopes when calling countTokens.
-		// This avoids Gemini SDKs failing hard during preflight token counting.
-		// Checked before error policy so it always works regardless of custom error codes.
 		if action == "countTokens" && isOAuth && isGeminiInsufficientScope(resp.Header, respBody) {
 			estimated := estimateGeminiCountTokens(body)
 			c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
@@ -1444,7 +1350,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			}, nil
 		}
 
-		// 统一错误策略：自定义错误码 + 临时不可调度
 		if s.rateLimitService != nil {
 			policy := s.finalErrorPolicy(ctx, account, resp.StatusCode, respBody, mappedModel, checkedPolicy)
 			switch policy {
@@ -1457,7 +1362,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 						_ = s.writeGoogleError(c, http.StatusInternalServerError, geminiCustomCodeSkippedClientMessage)
 					})
 				}
-				// 池模式：客户端写出与 ErrorPolicyNone 相同（状态码/响应体保真），仅跳过账号状态标记。
 				return nil, s.writeGeminiNativeUpstreamError(c, account, resp, respBody, requestID, isOAuth)
 			case ErrorPolicyMatched, ErrorPolicyTempUnscheduled:
 				if policy == ErrorPolicyMatched {
@@ -1490,9 +1394,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			}
 		}
 
-		// ErrorPolicyNone → 原有逻辑
 		s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-		// 精确匹配服务端配置类 400 错误，触发 failover + 临时封禁
 		if resp.StatusCode == http.StatusBadRequest {
 			msg400 := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 			if isGoogleProjectConfigError(msg400) {
@@ -1596,11 +1498,9 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		usage = &ClaudeUsage{}
 	}
 
-	// 图片生成计费
 	imageInputSize := s.extractImageInputSize(body)
 	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
-	// 客户端在收到结束分片前断开时只计已送达的图片。
 	if clientDisconnect && !streamFinished {
 		imageCount = observedGeminiImageOutputs(c)
 	}
@@ -1626,9 +1526,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	}, nil
 }
 
-// checkErrorPolicyInLoop 在重试循环内对上游错误响应检查错误策略，resp 已重建可直接使用。
-// checked 为 nil 表示未检查（非错误响应或未配置限流服务）；否则指向检查结果，
-// 非 ErrorPolicyNone 时调用者应 break 并由循环外的错误处理复用该结果。
 func (s *GeminiMessagesCompatService) checkErrorPolicyInLoop(
 	ctx context.Context, account *Account, resp *http.Response, mappedModel string,
 ) (checked *ErrorPolicyResult, rebuilt *http.Response) {
@@ -1646,10 +1543,6 @@ func (s *GeminiMessagesCompatService) checkErrorPolicyInLoop(
 	return &policy, rebuilt
 }
 
-// finalErrorPolicy 返回循环外处理最终上游错误响应时使用的错误策略。每个上游响应只检查一次：
-// 错误策略检查会触发临时不可调度规则，并据账号上已记录的 401 暂停把 401 升级为 error。
-// checked 非 nil 时它就是重试循环内对同一响应的检查结果，直接复用；否则在此检查。
-// 调用方保证 s.rateLimitService 非 nil。
 func (s *GeminiMessagesCompatService) finalErrorPolicy(
 	ctx context.Context, account *Account, statusCode int, body []byte, mappedModel string, checked *ErrorPolicyResult,
 ) ErrorPolicyResult {
@@ -1659,8 +1552,6 @@ func (s *GeminiMessagesCompatService) finalErrorPolicy(
 	return s.rateLimitService.CheckErrorPolicy(ctx, account, statusCode, body, mappedModel)
 }
 
-// cachedContentPassthroughInLoop 判断上游响应是否跳过同号重试与错误策略直接处理：引用缓存不存在，
-// 或绑定缓存的请求在上游网关账号上收到的 429 / 5xx。读取过的响应体以内存副本重建。
 func (s *GeminiMessagesCompatService) cachedContentPassthroughInLoop(ctx context.Context, account *Account, resp *http.Response) (passthrough bool, rebuilt *http.Response) {
 	if isGeminiBoundCacheUpstreamPassthrough(ctx, account, resp.StatusCode) {
 		return true, resp
@@ -1680,7 +1571,6 @@ func (s *GeminiMessagesCompatService) cachedContentPassthroughInLoop(ctx context
 	return isGeminiCachedContentNotFound(resp.StatusCode, body), rebuilt
 }
 
-// geminiMaxAttemptsPerAccount 返回可重试上游错误在单个账号上的最大请求次数（首次请求 + 同账号重试）。
 func (s *GeminiMessagesCompatService) geminiMaxAttemptsPerAccount() int {
 	if s == nil || s.cfg == nil {
 		return geminiDefaultSameAccountRetries + 1
@@ -1693,13 +1583,11 @@ func (s *GeminiMessagesCompatService) shouldRetryGeminiUpstreamError(account *Ac
 	case 429, 500, 502, 503, 504, 529:
 		return true
 	case 403:
-		// GeminiCli OAuth occasionally returns 403 transiently (activation/quota propagation); allow retry.
 		if account == nil || account.Type != AccountTypeOAuth {
 			return false
 		}
 		oauthType := strings.ToLower(strings.TrimSpace(account.GetCredential("oauth_type")))
 		if oauthType == "" && strings.TrimSpace(account.GetCredential("project_id")) != "" {
-			// Legacy/implicit Code Assist OAuth accounts.
 			oauthType = "code_assist"
 		}
 		return oauthType == "code_assist"
@@ -1717,10 +1605,6 @@ func (s *GeminiMessagesCompatService) shouldFailoverGeminiUpstreamError(statusCo
 	}
 }
 
-// skippedErrorPolicyFailoverError 命中 ErrorPolicySkipped（池模式、或自定义错误码未命中）
-// 时构造 failover 错误：可 failover 的状态码返回 UpstreamFailoverError，交给 handler 层换号
-// （池模式账号按 pool_mode_retry_count 先同账号重试）；返回 nil 表示状态码不可 failover，
-// 由调用方决定客户端写出。Skipped 只豁免账号状态标记，不豁免换号，与 OpenAI 网关路径一致。
 func (s *GeminiMessagesCompatService) skippedErrorPolicyFailoverError(c *gin.Context, account *Account, statusCode int, respBody []byte, upstreamRequestID string) *UpstreamFailoverError {
 	if !s.shouldFailoverGeminiUpstreamError(statusCode) {
 		return nil
@@ -1746,11 +1630,6 @@ func (s *GeminiMessagesCompatService) skippedErrorPolicyFailoverError(c *gin.Con
 	}
 }
 
-// boundCacheUpstreamPassthroughError 构造绑定显式缓存的请求在上游网关账号上收到 429 / 5xx 时的 failover 错误。
-// 缓存只存在于该账号，handler 不换号；池模式账号对 pool_mode_retry_status_codes 内的状态码按 pool_mode_retry_count
-// 同账号重试，用尽或不可重试时原样回写上游响应。故障在上游网关持有缓存的账号上，与本账号健康无关，
-// 因此可重试的错误标为请求级瞬时故障：重试用尽也不临时封禁本账号。可重试时每次尝试登记一条 retry 事件，
-// 重试成功的请求在 ops 记为恢复。
 func (s *GeminiMessagesCompatService) boundCacheUpstreamPassthroughError(c *gin.Context, account *Account, statusCode int, respBody []byte, upstreamRequestID string) *UpstreamFailoverError {
 	retryable := account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
 	if retryable {
@@ -1776,12 +1655,8 @@ func (s *GeminiMessagesCompatService) boundCacheUpstreamPassthroughError(c *gin.
 	}
 }
 
-// geminiCustomCodeSkippedClientMessage 自定义错误码未命中时对客户端隐藏上游细节的固定文案，
-// 与 OpenAI 网关路径同场景的文案一致。
 const geminiCustomCodeSkippedClientMessage = "Upstream gateway error"
 
-// upstreamErrorDetail 按配置截断上游错误响应体，用于 ops 错误日志的 Detail 字段；
-// 未开启 LogUpstreamErrorBody 时返回空。
 func (s *GeminiMessagesCompatService) upstreamErrorDetail(body []byte) string {
 	if s.cfg == nil || !s.cfg.Gateway.LogUpstreamErrorBody {
 		return ""
@@ -1793,9 +1668,6 @@ func (s *GeminiMessagesCompatService) upstreamErrorDetail(body []byte) string {
 	return truncateString(string(body), maxBytes)
 }
 
-// writeGeminiCustomCodeSkippedError 处理自定义错误码未命中且不可 failover 的上游错误：
-// 客户端统一收到 500 + 固定文案（由 write 按端点格式写出），不透传上游细节；
-// 上游真实状态码与错误信息仅记录到 ops 错误日志。
 func (s *GeminiMessagesCompatService) writeGeminiCustomCodeSkippedError(c *gin.Context, account *Account, upstreamStatus int, upstreamRequestID string, body []byte, write func()) error {
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
 	upstreamDetail := s.upstreamErrorDetail(body)
@@ -1819,8 +1691,6 @@ func (s *GeminiMessagesCompatService) writeGeminiCustomCodeSkippedError(c *gin.C
 	return fmt.Errorf("gemini upstream error: %d (not in custom error codes) message=%s", upstreamStatus, upstreamMsg)
 }
 
-// writeGeminiNativeUpstreamError 将不可 failover 的上游错误按原始状态码与响应体透传给客户端，
-// 并记录 ops 错误事件。状态码保真：下游据此区分请求级错误与可重试的链路故障。
 func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Context, account *Account, resp *http.Response, respBody []byte, requestID string, isOAuth bool) error {
 	respBody = unwrapIfNeeded(isOAuth, respBody)
 	upstreamMsg := s.recordGeminiNativeUpstreamError(c, account, resp.StatusCode, respBody, requestID)
@@ -1837,8 +1707,6 @@ func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Cont
 	return fmt.Errorf("gemini upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
 }
 
-// writeGeminiCachedContentNotFound 记录上游原始错误，并向客户端统一返回缓存不存在的 403：
-// 各上游的响应形态不同，且 Vertex 的文案含上游缓存资源 ID。失败由请求引用的缓存决定，ops 按客户端请求错误统计。
 func (s *GeminiMessagesCompatService) writeGeminiCachedContentNotFound(c *gin.Context, account *Account, resp *http.Response, respBody []byte, requestID string, isOAuth bool) error {
 	respBody = unwrapIfNeeded(isOAuth, respBody)
 	upstreamMsg := s.recordGeminiNativeUpstreamError(c, account, resp.StatusCode, respBody, requestID)
@@ -1848,7 +1716,6 @@ func (s *GeminiMessagesCompatService) writeGeminiCachedContentNotFound(c *gin.Co
 	return fmt.Errorf("gemini upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
 }
 
-// recordGeminiNativeUpstreamError 把上游错误响应登记到 ops 上下文，返回脱敏后的上游错误文案。
 func (s *GeminiMessagesCompatService) recordGeminiNativeUpstreamError(c *gin.Context, account *Account, statusCode int, respBody []byte, requestID string) string {
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -1878,7 +1745,6 @@ func sleepGeminiBackoff(attempt int) {
 		delay = geminiRetryMaxDelay
 	}
 
-	// +/- 20% jitter
 	r := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	jitter := time.Duration(float64(delay) * 0.2 * (r.Float64()*2 - 1))
 	sleepFor := delay + jitter
@@ -1973,7 +1839,6 @@ func (s *GeminiMessagesCompatService) writeGeminiMappedError(c *gin.Context, acc
 		if errType == "" {
 			errType = "invalid_request_error"
 		}
-		// 400 是确定性的请求错误：回传上游 message（已脱敏），客户端据此定位非法字段。
 		if errMsg == "" {
 			errMsg = upstreamMsg
 		}
@@ -2110,10 +1975,8 @@ func mapGeminiErrorBodyToClaudeError(body []byte) *claudeErrorMapping {
 	case "RESOURCE_EXHAUSTED":
 		mapped.StatusCode = http.StatusTooManyRequests
 	default:
-		// Keep StatusCode unset and let HTTP status mapping decide.
 	}
 
-	// Keep messages generic by default; upstream error message can be long or include sensitive fragments.
 	return mapped
 }
 
@@ -2143,8 +2006,8 @@ func mapGeminiStatusToClaudeErrorType(status string) string {
 type geminiStreamResult struct {
 	usage            *ClaudeUsage
 	firstTokenMs     *int
-	clientDisconnect bool // 客户端在流式传输中途断开，结果为断开前已收集的部分
-	finished         bool // 断开前已收到上游 finishReason
+	clientDisconnect bool
+	finished         bool
 }
 
 func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context, resp *http.Response, originalModel string) (*ClaudeUsage, error) {
@@ -2326,12 +2189,6 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				continue
 			}
 			if text, ok := part["text"].(string); ok && text != "" {
-				// Close an open tool_use block before starting text, mirroring
-				// the functionCall branch (which closes open text blocks) and
-				// the chat-completions sibling's closeOpenTool(). Otherwise a
-				// tool→text sequence keeps the tool_use block open while the
-				// text block starts, emitting overlapping Anthropic content
-				// blocks that violate the SSE contract.
 				if openToolIndex >= 0 {
 					writeSSE(c.Writer, "content_block_stop", map[string]any{
 						"type":  "content_block_stop",
@@ -2390,7 +2247,6 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					name = "tool"
 				}
 
-				// Close any open text block before tool_use.
 				if openBlockIndex >= 0 {
 					writeSSE(c.Writer, "content_block_stop", map[string]any{
 						"type":  "content_block_stop",
@@ -2400,7 +2256,6 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					openBlockType = ""
 				}
 
-				// If we receive streamed tool args in pieces, keep a single tool block open and emit deltas.
 				argsJSONText := geminiToolCallArgsJSON(fc["args"])
 				if openToolIndex >= 0 && toolBoundary.startsNewBlock(openToolName, seenToolJSON.seen.String(), argsJSONText, fc) {
 					writeSSE(c.Writer, "content_block_stop", map[string]any{
@@ -2452,7 +2307,6 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			usage = *u
 		}
 
-		// Process the final unterminated line at EOF as well.
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -2512,7 +2366,6 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-// generateAnthropicMsgID 生成 Anthropic 官方格式的 message ID：msg_01 + 22 位 Base62
 func generateAnthropicMsgID() string {
 	const charset = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 	const idLen = 22
@@ -2564,19 +2417,17 @@ func collectGeminiSSE(cfg *config.Config, body io.Reader, isOAuth bool) (map[str
 	return collected, usage, err
 }
 
-// geminiSSECollectStats 记录一次 SSE 聚合读到的 data 事件数，以及非 data 行的兜底内容。
 type geminiSSECollectStats struct {
 	dataEvents int
 	fallback   *geminiSSEFallbackBody
 }
 
-// collectGeminiSSEObserved 在聚合的同时把每个解包后的事件原文交给 observe（可为 nil）。
 func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
 	reader := newBoundedSSELineReader(body, cfg)
 
 	var last map[string]any
 	var lastWithParts map[string]any
-	var collectedTextParts []string // Collect all text parts for aggregation
+	var collectedTextParts []string
 	usage := &ClaudeUsage{}
 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
 
@@ -2621,7 +2472,6 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 						}
 						if parts := extractGeminiParts(parsed); len(parts) > 0 {
 							lastWithParts = parsed
-							// Collect text from each part for aggregation
 							for _, part := range parts {
 								if text, ok := part["text"].(string); ok && text != "" {
 									collectedTextParts = append(collectedTextParts, text)
@@ -2654,50 +2504,40 @@ func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) 
 	return map[string]any{}
 }
 
-// mergeCollectedTextParts merges all collected text chunks into the final response.
-// This fixes the issue where non-streaming responses only returned the last chunk
-// instead of the complete aggregated text.
 func mergeCollectedTextParts(response map[string]any, textParts []string) map[string]any {
 	if len(textParts) == 0 {
 		return response
 	}
 
-	// Join all text parts
 	mergedText := strings.Join(textParts, "")
 
-	// Deep copy response
 	result := make(map[string]any)
 	for k, v := range response {
 		result[k] = v
 	}
 
-	// Get or create candidates
 	candidates, ok := result["candidates"].([]any)
 	if !ok || len(candidates) == 0 {
 		candidates = []any{map[string]any{}}
 	}
 
-	// Get first candidate
 	candidate, ok := candidates[0].(map[string]any)
 	if !ok {
 		candidate = make(map[string]any)
 		candidates[0] = candidate
 	}
 
-	// Get or create content
 	content, ok := candidate["content"].(map[string]any)
 	if !ok {
 		content = map[string]any{"role": "model"}
 		candidate["content"] = content
 	}
 
-	// Get existing parts
 	existingParts, ok := content["parts"].([]any)
 	if !ok {
 		existingParts = []any{}
 	}
 
-	// Find and update first text part, or create new one
 	newParts := make([]any, 0, len(existingParts)+1)
 	textUpdated := false
 
@@ -2708,7 +2548,6 @@ func mergeCollectedTextParts(response map[string]any, textParts []string) map[st
 			continue
 		}
 		if _, hasText := pm["text"]; hasText && !textUpdated {
-			// Replace with merged text
 			newPart := make(map[string]any)
 			for k, v := range pm {
 				newPart[k] = v
@@ -2734,8 +2573,8 @@ func mergeCollectedTextParts(response map[string]any, textParts []string) map[st
 type geminiNativeStreamResult struct {
 	usage            *ClaudeUsage
 	firstTokenMs     *int
-	clientDisconnect bool // 客户端在流式传输中途断开，结果为断开前已收集的部分
-	finished         bool // 断开前已收到上游 finishReason
+	clientDisconnect bool
+	finished         bool
 }
 
 func isGeminiInsufficientScope(headers http.Header, body []byte) bool {
@@ -2746,11 +2585,6 @@ func isGeminiInsufficientScope(headers http.Header, body []byte) bool {
 	return strings.Contains(lower, "insufficient authentication scopes") || strings.Contains(lower, "access_token_scope_insufficient")
 }
 
-// isGeminiCachedContentNotFound 识别请求引用的显式缓存不存在（含已过期、已删除、不属于当前项目）时上游的响应，
-// 这类响应由请求的 cachedContent 决定，与账号凭据状态无关：
-//   - AI Studio 及本系统网关：一律 403 "CachedContent not found (or permission denied)"；
-//   - Vertex 生成请求：400 "Invalid resource state for cache content {id}."；
-//   - Vertex 缓存资源 GET / PATCH / DELETE：404 "Cached content {id} is not found."。
 func isGeminiCachedContentNotFound(statusCode int, body []byte) bool {
 	lower := strings.ToLower(string(body))
 	switch statusCode {
@@ -2768,7 +2602,6 @@ func isGeminiCachedContentNotFound(statusCode int, body []byte) bool {
 func estimateGeminiCountTokens(reqBody []byte) int {
 	total := 0
 
-	// systemInstruction.parts[].text
 	gjson.GetBytes(reqBody, "systemInstruction.parts").ForEach(func(_, part gjson.Result) bool {
 		if t := strings.TrimSpace(part.Get("text").String()); t != "" {
 			total += estimateTokensForText(t)
@@ -2776,7 +2609,6 @@ func estimateGeminiCountTokens(reqBody []byte) int {
 		return true
 	})
 
-	// contents[].parts[].text
 	gjson.GetBytes(reqBody, "contents").ForEach(func(_, content gjson.Result) bool {
 		content.Get("parts").ForEach(func(_, part gjson.Result) bool {
 			if t := strings.TrimSpace(part.Get("text").String()); t != "" {
@@ -2810,10 +2642,8 @@ func estimateTokensForText(s string) int {
 	}
 	asciiRatio := float64(ascii) / float64(len(runes))
 	if asciiRatio >= 0.8 {
-		// Roughly 4 chars per token for English-like text.
 		return (len(runes) + 3) / 4
 	}
-	// For CJK-heavy text, approximate 1 rune per token.
 	return len(runes)
 }
 
@@ -2917,12 +2747,10 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 
 	for {
 		line, err := reader.ReadLineString()
-		// 读错误时 line 是未以换行结尾的残行，不透传也不参与用量统计；EOF 时的末行完整有效。
 		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				// Keepalive / done markers
 				if payload == "" || payload == "[DONE]" {
 					_, _ = io.WriteString(c.Writer, line)
 					flusher.Flush()
@@ -2961,10 +2789,8 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 					}
 
 					if isOAuth {
-						// SSE format requires double newline (\n\n) to separate events
 						_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", rawToWrite)
 					} else {
-						// Pass-through for AI Studio responses.
 						_, _ = io.WriteString(c.Writer, line)
 					}
 					flusher.Flush()
@@ -2996,8 +2822,6 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnect, finished: finished}, nil
 }
 
-// unwrapGeminiResponse 解包 Gemini OAuth 响应中的 response 字段
-// 使用 gjson 零拷贝提取，避免完整 Unmarshal+Marshal
 func unwrapGeminiResponse(raw []byte) ([]byte, error) {
 	result := gjson.GetBytes(raw, "response")
 	if result.Exists() && result.Type == gjson.JSON {
@@ -3023,7 +2847,6 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 						if !ok {
 							continue
 						}
-						// 思考摘要不属于正文；非流式响应不输出思考内容。
 						if text, ok := pm["text"].(string); ok && text != "" && !isGeminiThoughtPart(pm) {
 							contentBlocks = append(contentBlocks, map[string]any{
 								"type": "text",
@@ -3109,7 +2932,6 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 	cached := usage.Get("cachedContentTokenCount")
 	thoughts := usage.Get("thoughtsTokenCount")
 
-	// 从 candidatesTokensDetails 提取 IMAGE 模态 token 数
 	var imageTokens gjson.Result
 	candidateDetails := usage.Get("candidatesTokensDetails")
 	if candidateDetails.Exists() {
@@ -3122,16 +2944,11 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 		})
 	}
 
-	// A frame without usage counters must not replace usage already seen in the stream.
-	// Explicit zeroes are valid counters.
 	if prompt.Type == gjson.Null && cand.Type == gjson.Null && cached.Type == gjson.Null &&
 		thoughts.Type == gjson.Null && imageTokens.Type == gjson.Null {
 		return nil
 	}
 
-	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
-	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
-	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
 	cacheReadTokens := int(cached.Int())
 	return &ClaudeUsage{
 		InputTokens:          max(int(prompt.Int())-cacheReadTokens, 0),
@@ -3161,7 +2978,6 @@ func asInt(v any) (int, bool) {
 }
 
 func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, body []byte) {
-	// 遵守自定义错误码策略：未命中则跳过所有限流处理
 	if !account.ShouldHandleErrorCode(statusCode) {
 		return
 	}
@@ -3172,8 +2988,6 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 	if statusCode != 429 {
 		return
 	}
-	// 池模式账号不写账号级限流：账号留在池内，由 failover / 同号重试消化 429。
-	// 自定义错误码优先级高于池模式，开启后仍按其命中结果标记。
 	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
 		return
 	}
@@ -3189,10 +3003,8 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 
 	resetAt := ParseGeminiRateLimitResetTime(body)
 	if resetAt == nil {
-		// 根据账号类型使用不同的默认重置时间
 		var ra time.Time
 		if isCodeAssist || oauthType == "google_one" {
-			// Gemini CLI / Google One: fallback cooldown by tier
 			cooldown := geminiCooldownForTier(tierID)
 			if s.rateLimitService != nil {
 				cooldown = s.rateLimitService.GeminiCooldown(ctx, account)
@@ -3204,22 +3016,17 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 				logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d (Google One OAuth, tier=%s, project=%s) rate limited, cooldown=%v", account.ID, tierID, projectID, time.Until(ra).Truncate(time.Second))
 			}
 		} else if account.IsVertexServiceAccount() {
-			// 共享容量不足描述的是请求当时的上游容量，不是账号额度：账号保持可调度，
-			// 由请求内的同号退避重试与换号消化。
 			if isVertexSharedCapacity429(body) {
 				logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d (Vertex service account, project=%s) shared capacity exhausted, account stays schedulable", account.ID, projectID)
 				return
 			}
-			// 项目配额、预留吞吐等账号自身的限速是短窗口 RPM/TPM，无每日配额，短冷却后即可恢复
 			ra = time.Now().Add(geminiVertexFallbackCooldown)
 			logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d (Vertex service account, project=%s) rate limited, cooldown=%v", account.ID, projectID, time.Until(ra).Truncate(time.Second))
 		} else {
-			// API Key / AI Studio OAuth: PST 午夜
 			if ts := nextGeminiDailyResetUnix(); ts != nil {
 				ra = time.Unix(*ts, 0)
 				logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d (API Key/AI Studio, type=%s) rate limited, reset at PST midnight (%v)", account.ID, account.Type, ra)
 			} else {
-				// 兜底：5 分钟
 				ra = time.Now().Add(5 * time.Minute)
 				logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d rate limited, fallback to 5min", account.ID)
 			}
@@ -3228,16 +3035,12 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 		return
 	}
 
-	// 使用解析到的重置时间
 	resetTime := time.Unix(*resetAt, 0)
 	_ = s.accountRepo.SetRateLimited(ctx, account.ID, resetTime)
 	logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini 429] Account %d rate limited until %v (oauth_type=%s, tier=%s)",
 		account.ID, resetTime, oauthType, tierID)
 }
 
-// isVertexSharedCapacity429 判断 Vertex 429 是否为按量付费共享容量不足：RESOURCE_EXHAUSTED、
-// 不带任何错误明细（RetryInfo / QuotaFailure / ErrorInfo），文案为 "Resource exhausted ... try again later"
-// 且不涉及项目配额或预留吞吐。其他形态的 429 按账号自身限速处理。
 func isVertexSharedCapacity429(body []byte) bool {
 	errObj := gjson.GetBytes(body, "error")
 	if !errObj.Exists() {
@@ -3259,8 +3062,6 @@ func isVertexSharedCapacity429(body []byte) bool {
 	return !strings.Contains(msg, "quota") && !strings.Contains(msg, "provisioned throughput")
 }
 
-// handleGeminiThirdParty429 处理第三方上游的 429：不套用 AI Studio 每日配额语义，
-// 只认响应里显式给出的重试时间，否则走全局 429 兜底冷却。
 func (s *GeminiMessagesCompatService) handleGeminiThirdParty429(ctx context.Context, account *Account, body []byte) {
 	if resetAt := parseGeminiRetryDelayResetTime(body); resetAt != nil {
 		resetTime := time.Unix(*resetAt, 0)
@@ -3275,7 +3076,6 @@ func (s *GeminiMessagesCompatService) handleGeminiThirdParty429(ctx context.Cont
 	_ = s.accountRepo.SetRateLimited(ctx, account.ID, time.Now().Add(defaultRateLimit429CooldownSeconds*time.Second))
 }
 
-// ParseGeminiRateLimitResetTime 解析 Gemini 格式的 429 响应，返回重置时间的 Unix 时间戳
 func ParseGeminiRateLimitResetTime(body []byte) *int64 {
 	errMsg := gjson.GetBytes(body, "error.message").String()
 	if looksLikeGeminiDailyQuota(errMsg) {
@@ -3286,23 +3086,17 @@ func ParseGeminiRateLimitResetTime(body []byte) *int64 {
 	return parseGeminiRetryDelayResetTime(body)
 }
 
-// parseGeminiRetryDelayResetTime 只解析响应里显式给出的重试时长，返回重置时间的 Unix 时间戳。
 func parseGeminiRetryDelayResetTime(body []byte) *int64 {
-	// 第一阶段：gjson 结构化提取
-	// 遍历 error.details 查找 quotaResetDelay（AI Studio）或 RetryInfo.retryDelay（Vertex）
 	var found *int64
 	gjson.GetBytes(body, "error.details").ForEach(func(_, detail gjson.Result) bool {
 		if v := detail.Get("metadata.quotaResetDelay").String(); v != "" {
 			if dur, err := time.ParseDuration(v); err == nil {
-				// Use ceil to avoid undercounting fractional seconds (e.g. 10.1s should not become 10s),
-				// which can affect scheduling decisions around thresholds (like 10s).
 				ts := time.Now().Unix() + int64(math.Ceil(dur.Seconds()))
 				found = &ts
 				return false
 			}
 			return true
 		}
-		// Vertex 标准错误格式：google.rpc.RetryInfo.retryDelay（"39s" / "1.5s"）
 		if detail.Get("@type").String() == geminiRetryInfoTypeURL {
 			if dur, err := time.ParseDuration(detail.Get("retryDelay").String()); err == nil && dur > 0 {
 				if dur > geminiRetryInfoMaxDelay {
@@ -3319,7 +3113,6 @@ func parseGeminiRetryDelayResetTime(body []byte) *int64 {
 		return found
 	}
 
-	// 第二阶段：regex 回退匹配 "Please retry in Xs"
 	matches := retryInRegex.FindStringSubmatch(string(body))
 	if len(matches) == 2 {
 		if dur, err := time.ParseDuration(matches[1] + "s"); err == nil {
@@ -3346,7 +3139,6 @@ func nextGeminiDailyResetUnix() *int64 {
 }
 
 func ensureGeminiFunctionCallThoughtSignatures(body []byte) []byte {
-	// Fast path: only run when functionCall is present.
 	if !bytes.Contains(body, []byte(`"functionCall"`)) {
 		return body
 	}
@@ -3429,14 +3221,10 @@ func extractGeminiParts(geminiResp map[string]any) []map[string]any {
 	return nil
 }
 
-// geminiTextDelta tracks the text already emitted for one stream block. Only the
-// storage differs from concatenating strings: appends are amortized, so
-// delta-mode streams no longer copy the whole prefix on every chunk.
 type geminiTextDelta struct {
 	seen strings.Builder
 }
 
-// next returns the part of incoming that has not been emitted yet.
 func (d *geminiTextDelta) next(incoming string) string {
 	incoming = strings.TrimSuffix(incoming, "\u0000")
 	if incoming == "" {
@@ -3444,17 +3232,14 @@ func (d *geminiTextDelta) next(incoming string) string {
 	}
 	seen := d.seen.String()
 
-	// Cumulative mode: incoming contains full text so far.
 	if strings.HasPrefix(incoming, seen) {
 		delta := incoming[len(seen):]
 		_, _ = d.seen.WriteString(delta)
 		return delta
 	}
-	// Duplicate/rewind: ignore.
 	if strings.HasPrefix(seen, incoming) {
 		return ""
 	}
-	// Delta mode: treat incoming as incremental chunk.
 	_, _ = d.seen.WriteString(incoming)
 	return incoming
 }
@@ -3510,7 +3295,6 @@ func convertClaudeMessagesToGeminiGenerateContent(body []byte, model string) ([]
 }
 
 func stripGeminiFunctionIDs(req map[string]any) {
-	// Defensive cleanup: some upstreams reject unexpected `id` fields in functionCall/functionResponse.
 	contents, ok := req["contents"].([]any)
 	if !ok {
 		return
@@ -3586,10 +3370,8 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 		droppedThinking := false
 		switch content := mm["content"].(type) {
 		case string:
-			// 字符串形式的 content，保留所有内容（包括空白）
 			parts = append(parts, map[string]any{"text": content})
 		case []any:
-			// 如果只有一个 block，不过滤空白（让上游 API 报错）
 			singleBlock := len(content) == 1
 			var toolImageParts []any
 
@@ -3598,7 +3380,6 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 				if !ok {
 					continue
 				}
-				// 历史思考块不回传给 Gemini：Gemini 的思考连续性由 thoughtSignature 承载。
 				if bt, _ := bm["type"].(string); bt == "thinking" || bt == "redacted_thinking" {
 					droppedThinking = true
 					continue
@@ -3607,8 +3388,6 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 				switch bt {
 				case "text":
 					if text, ok := bm["text"].(string); ok {
-						// 单个 block 时保留所有内容（包括空白）
-						// 多个 blocks 时过滤掉空白
 						if singleBlock || strings.TrimSpace(text) != "" {
 							parts = append(parts, map[string]any{"text": text})
 						}
@@ -3668,7 +3447,6 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 						}
 					}
 				default:
-					// best-effort: preserve unknown blocks as text
 					if b, err := json.Marshal(bm); err == nil {
 						parts = append(parts, map[string]any{"text": string(b)})
 					}
@@ -3676,9 +3454,7 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 			}
 			parts = append(parts, toolImageParts...)
 		default:
-			// ignore
 		}
-		// 只含思考块的消息去掉思考后为空，整条跳过（Gemini 拒收空 parts）。
 		if droppedThinking && len(parts) == 0 {
 			continue
 		}
@@ -3688,11 +3464,6 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 			"parts": parts,
 		})
 	}
-	// Gemini/Vertex 拒收「以 functionResponse 开头、后面还跟着其它 part」的最后一个 turn，
-	// 报错文案是误导性的 "Requests ending with a model turn are not supported."。
-	// 客户端在工具结果后紧跟一条 user 文本时（例如 ACP nudge），CC→Claude 的
-	// mergeConsecutiveMessages 会把它并进同一个 user 消息，这里再把尾部的非
-	// functionResponse part 拆成独立的一轮 user，语义顺序不变。
 	if n := len(out); n > 0 {
 		if last, ok := out[n-1].(map[string]any); ok {
 			if parts, ok := last["parts"].([]any); ok {
@@ -3798,10 +3569,8 @@ func convertClaudeToolsToGeminiTools(tools any) []any {
 		var name, desc string
 		var params any
 
-		// 检查是否为 custom 类型工具 (MCP)
 		toolType, _ := tm["type"].(string)
 		if toolType == "custom" {
-			// Custom 格式: 从 custom 字段获取 description 和 input_schema
 			custom, ok := tm["custom"].(map[string]any)
 			if !ok {
 				continue
@@ -3810,7 +3579,6 @@ func convertClaudeToolsToGeminiTools(tools any) []any {
 			desc, _ = custom["description"].(string)
 			params = custom["input_schema"]
 		} else {
-			// 标准格式: 从顶层字段获取
 			name, _ = tm["name"].(string)
 			desc, _ = tm["description"].(string)
 			params = tm["input_schema"]
@@ -3820,14 +3588,12 @@ func convertClaudeToolsToGeminiTools(tools any) []any {
 			continue
 		}
 
-		// 为 nil params 提供默认值
 		if params == nil {
 			params = map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
 			}
 		}
-		// 清理 JSON Schema
 		cleanedParams := cleanToolSchema(params)
 
 		funcDecls = append(funcDecls, map[string]any{
@@ -3896,15 +3662,9 @@ func normalizeGeminiRequestForAIStudio(body []byte) []byte {
 
 func isClaudeWebSearchToolMap(tool map[string]any) bool {
 	toolType, _ := tool["type"].(string)
-	// A function named web_search is still a client-side function. This is
-	// especially important for Chat Completions clients such as Hermes, whose
-	// built-in runtime tools are represented as ordinary function tools.
-	// Promote only explicitly typed server-side search tools to Gemini's
-	// built-in googleSearch tool.
 	return strings.HasPrefix(toolType, "web_search") || toolType == "google_search"
 }
 
-// cleanToolSchema 清理工具的 JSON Schema，移除 Gemini 不支持的字段
 func cleanToolSchema(schema any) any {
 	return cleanToolSchemaNode(schema, true)
 }
@@ -3926,7 +3686,6 @@ func cleanToolSchemaNode(schema any, schemaNode bool) any {
 
 		cleaned := make(map[string]any)
 		for key, value := range v {
-			// 跳过不支持的字段
 			if key == "$schema" || key == "$id" || key == "$ref" ||
 				key == "$defs" || key == "definitions" ||
 				key == "additionalProperties" || key == "patternProperties" || key == "minLength" ||
@@ -3995,8 +3754,6 @@ func cleanToolSchemaNode(schema any, schemaNode bool) any {
 					cleaned["type"] = "STRING"
 				}
 			}
-			// Non-string constants are unsupported: omit the constant, retain the
-			// original type, and do not stringify the constant or infer a type.
 			delete(cleaned, "const")
 		}
 		if enum, ok := cleaned["enum"].([]any); ok {
@@ -4006,7 +3763,6 @@ func cleanToolSchemaNode(schema any, schemaNode bool) any {
 				delete(cleaned, "enum")
 			}
 		}
-		// 规范化 type 字段为大写
 		if typeVal, ok := cleaned["type"].(string); ok {
 			cleaned["type"] = strings.ToUpper(typeVal)
 		} else if typeValues, ok := cleaned["type"].([]any); ok {

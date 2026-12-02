@@ -7,9 +7,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
-// withGatewayProfitControlGate installs the gate only for explicitly marked
-// token requests. This keeps media, metadata, and models-list paths outside
-// the profit-control surface by construction.
 func (s *GatewayService) withGatewayProfitControlGate(ctx context.Context, groupID *int64) context.Context {
 	if _, ok := gatewayTokenRequestPricingAtFromContext(ctx); !ok || groupID == nil || *groupID <= 0 {
 		return ctx
@@ -67,16 +64,24 @@ func (s *GatewayService) resolveProfitControlGroup(ctx context.Context, groupID 
 		return group, nil
 	}
 	if s.schedulerSnapshot != nil {
-		// Lite 读取：门只用平台/倍率/利润/高峰字段，不需要账号计数聚合。
 		return s.schedulerSnapshot.GetGroupByIDLite(ctx, groupID)
 	}
 	return s.resolveGroupByID(ctx, groupID)
 }
 
-// GatewayProfitControlVetoLatest performs the terminal post-slot check against
-// the latest scheduler snapshot. Snapshot read failures are deliberately
-// fail-open to preserve availability, but are observable.
 func (s *GatewayService) GatewayProfitControlVetoLatest(ctx context.Context, selected *Account) (*Account, bool, string) {
+	if _, simple := simpleGroupRouting(ctx); simple && selected != nil {
+		selection := &AccountSelectionResult{Account: selected}
+		valid, err := refreshSimpleGroupSelection(ctx, s.accountRepo, selection)
+		if err != nil {
+			return selected, true, "simple_group_account_read_failed"
+		}
+		if !valid {
+			return selected, true, "simple_group_account_changed"
+		}
+		vetoed, reason := openAIProfitControlVetoReason(ctx, selection.Account)
+		return selection.Account, vetoed, reason
+	}
 	return profitControlVetoLatest(ctx, selected, s.schedulerSnapshot)
 }
 
@@ -92,8 +97,6 @@ func profitControlVetoLatest(ctx context.Context, selected *Account, snapshot *S
 			slog.Warn("profit_control_account_refresh_failed", "group_id", gate.groupID, "platform", gate.platform, "account_id", selected.ID, "error", err)
 			openAIProfitControlObserverInstance.recordRefreshFailure(gate.groupID, gate.platform, gate.threshold)
 		} else if !refreshed.UpdatedAt.Before(selected.UpdatedAt) {
-			// 选号路径可能已做过 DB recheck，selected 比缓存快照更新鲜；只有
-			// 快照不落后时才替换，避免终检把新鲜账号换回较旧的缓存对象。
 			latest = refreshed
 		}
 	}

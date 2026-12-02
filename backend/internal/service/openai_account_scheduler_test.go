@@ -474,10 +474,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_DefaultDisabledUsesLega
 	require.False(t, decision.StickyPreviousHit)
 }
 
-// Regression: the legacy load-batch path had two bare ErrNoAvailableAccounts
-// exits that bypassed the diagnostics added for both the advanced scheduler and
-// the non-batched legacy selector. This is the default path when load batching
-// is enabled, so quota auto-pause could still surface as an opaque 503.
 func TestOpenAIGatewayService_SelectAccountWithScheduler_DefaultDisabled_LoadBatchReportsFilterReasons(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
@@ -750,9 +746,6 @@ func TestOpenAIGatewayService_SelectAccountForTokenCount_DoesNotAcquireGeneratio
 	require.Empty(t, acquiredIDs, "token counting must not acquire a generation slot")
 }
 
-// 生图意图的 /v1/responses 请求要求 OpenAIEndpointCapabilityResponses：探测确认
-// 不支持 Responses API 的 APIKey 账号必须被排除，避免 forward 阶段降级为无法生图
-// 的 Chat Completions 直转（#4417）。
 func TestOpenAIGatewayService_SelectAccountWithScheduler_ResponsesCapabilityExcludesUnsupportedAPIKey(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
@@ -774,7 +767,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_ResponsesCapabilityExcl
 		ID: 37001, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0,
 	}
-	// 更高优先级但探测确认不支持 Responses——若门控失效会被优先选中。
 	unsupported := Account{
 		ID: 37002, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 5,
@@ -819,9 +811,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_ResponsesCapabilityExcl
 	})
 }
 
-// alpha/search 调度必须同时放行 OAuth 与 APIKey 账号：v0.1.157 曾因 OAuth-only
-// 门控把 APIKey 账号从候选池剔除，纯 APIKey 分组的独立搜索请求在选号阶段就
-// 报无可用账号，Codex 网页搜索整体失效（转发层其实一直支持 APIKey 路径）。
 func TestOpenAIGatewayService_SelectAccountWithScheduler_AlphaSearchAllowsAPIKeyAccount(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
@@ -977,11 +966,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_GrokMediaCapabilityFilt
 	})
 }
 
-// Regression #4599: when the advanced scheduler's load-balance initial filter
-// drops every candidate, the resulting "no available OpenAI accounts" error must
-// carry per-reason exclusion counts. Previously all filter branches were silent
-// (debug logs at best), so a 503 with excluded_account_count=0 could not be
-// diagnosed from the error alone.
 func TestOpenAIGatewayService_SelectAccountWithScheduler_NoAvailableErrorReportsQuotaAutoPauseExclusion(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
@@ -1026,8 +1010,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_NoAvailableErrorReports
 
 	ctx := context.Background()
 	groupID := int64(101202)
-	// OAuth account with empty model_mapping: foreign-family models (grok-*)
-	// are not servable by Codex upstream (#3662) and are dropped by the filter.
 	accounts := []Account{
 		{
 			ID:          38111,
@@ -1106,7 +1088,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_NoAvailableErrorAggrega
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 	require.Nil(t, selection)
-	// Reasons are sorted lexicographically, so the message is deterministic.
 	require.EqualError(t, err, "no available OpenAI accounts supporting model: gpt-5.4-mini (pool=3, filtered: excluded=1 model_not_supported=1 quota_auto_pause_7d=1)")
 }
 
@@ -1739,8 +1720,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SkipsQuarantinedSharedP
 func TestOpenAIGatewayService_SelectAccountWithScheduler_FailsOpenWhenAllProxiesQuarantined(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
-	// Every schedulable account shares the quarantined proxy: the circuit must
-	// degrade to a preference instead of zeroing out capacity (#5056).
 	proxyA := int64(5056)
 	accounts := []Account{
 		{ID: 505601, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, ProxyID: &proxyA},
@@ -1909,14 +1888,8 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_UsesGlobalDefa
 	require.Equal(t, int64(35402), account.ID)
 }
 
-// Regression: a per-account explicit-disable flag exempts the account from auto-pause
-// even when a global default threshold is set. Without this, "leave threshold blank"
-// silently falls back to global default and admins have no way to whitelist a single
-// account.
 func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_PerAccountDisableOverridesGlobalDefault(t *testing.T) {
 	ctx := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.95})
-	// Account has high usage AND no per-account threshold (would normally fall back to
-	// the global default and get paused), but the explicit disable flag is set.
 	primary := Account{
 		ID:          35701,
 		Platform:    PlatformOpenAI,
@@ -1939,7 +1912,6 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_PerAccountDisa
 	require.Equal(t, int64(35701), account.ID)
 }
 
-// Disable is per-window: disabling only 5h must still allow 7d auto-pause to fire.
 func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_PerWindowDisableScoped(t *testing.T) {
 	ctx := context.Background()
 	primary := Account{
@@ -1968,9 +1940,6 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_PerWindowDisab
 
 func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_StaleUsageWindowResetSkipsPause(t *testing.T) {
 	ctx := context.Background()
-	// Usage is over threshold but the window's reset time has already passed, so the
-	// cached percentage is stale (the real window rolled over) and the account must NOT
-	// stay paused — otherwise it could be skipped forever with no traffic to refresh it.
 	primary := Account{
 		ID:          35501,
 		Platform:    PlatformOpenAI,
@@ -1996,7 +1965,6 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_StaleUsageWind
 
 func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_FreshUsageWindowStillPauses(t *testing.T) {
 	ctx := context.Background()
-	// Same as above but the window has not reset yet, so the account stays paused.
 	primary := Account{
 		ID:          35601,
 		Platform:    PlatformOpenAI,
@@ -2020,11 +1988,6 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_FreshUsageWind
 	require.Equal(t, int64(35602), account.ID)
 }
 
-// Issue #2994: an account poisoned with an inflated used% (e.g. from the reverted #2918
-// inversion) gets excluded from scheduling, and a paused account never receives traffic to
-// refresh its snapshot. When the snapshot is stale (codex_usage_updated_at older than the
-// staleness bound) the account must be allowed a request so it can self-heal from the real
-// response headers when no valid future window reset is known.
 func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_StaleUsageSnapshotSkipsPause_Issue2994(t *testing.T) {
 	ctx := context.Background()
 	primary := Account{
@@ -2038,9 +2001,7 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_StaleUsageSnap
 		Extra: map[string]any{
 			"codex_5h_used_percent":   99.0,
 			"auto_pause_5h_threshold": 0.95,
-			// No reset time is known, so stale snapshot self-heal applies.
-			// Snapshot is stale: older than openAICodexAutoPauseStaleAfter (2h).
-			"codex_usage_updated_at": time.Now().Add(-3 * time.Hour).Format(time.RFC3339),
+			"codex_usage_updated_at":  time.Now().Add(-3 * time.Hour).Format(time.RFC3339),
 		},
 	}
 	secondary := Account{ID: 35702, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 5}
@@ -2052,9 +2013,6 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_StaleUsageSnap
 	require.Equal(t, int64(35701), account.ID)
 }
 
-// Issue #2994 guardrail: a genuinely-exhausted account whose snapshot was refreshed recently
-// (codex_usage_updated_at fresh) must STILL be auto-paused. The stale self-heal must not let a
-// real 99%-used account escape pause.
 func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_FreshExhaustedSnapshotStillPauses_Issue2994(t *testing.T) {
 	ctx := context.Background()
 	primary := Account{
@@ -2069,8 +2027,7 @@ func TestOpenAIGatewayService_SelectAccountForModelWithExclusions_FreshExhausted
 			"codex_5h_used_percent":   99.0,
 			"auto_pause_5h_threshold": 0.95,
 			"codex_5h_reset_at":       time.Now().Add(time.Hour).Format(time.RFC3339),
-			// Snapshot refreshed 1 minute ago: not stale, so the account stays paused.
-			"codex_usage_updated_at": time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"codex_usage_updated_at":  time.Now().Add(-time.Minute).Format(time.RFC3339),
 		},
 	}
 	secondary := Account{ID: 35802, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 5}
@@ -2274,7 +2231,7 @@ func TestOpenAIGatewayService_SelectAccountWithLoadAwareness_DBFreshGroupRecheck
 	require.Equal(t, staleBackup.ID, selection.WaitPlan.AccountID)
 }
 
-func TestOpenAIGatewayService_RecheckSelectedOpenAIAccountFromDB_SimpleModeUsesFullPool(t *testing.T) {
+func TestOpenAIGatewayService_RecheckSelectedOpenAIAccountFromDB_SimpleModeEnforcesPool(t *testing.T) {
 	grouped := Account{ID: 34301, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{99}}
 	svc := &OpenAIGatewayService{
 		accountRepo:       schedulerTestOpenAIAccountRepo{accounts: []Account{grouped}},
@@ -2285,6 +2242,9 @@ func TestOpenAIGatewayService_RecheckSelectedOpenAIAccountFromDB_SimpleModeUsesF
 
 	for _, groupID := range []*int64{nil, &requestedGroupID} {
 		fresh := svc.recheckSelectedOpenAIAccountFromDB(context.Background(), &grouped, groupID, PlatformOpenAI, "gpt-5.1", false, "")
+		require.Nil(t, fresh)
+		ctx := context.WithValue(context.Background(), simpleGroupRoutingContextKey{}, simpleGroupRoutingSnapshot{groupID: derefGroupID(groupID), policy: SimpleModeGroupRoutingPolicy{Simple: true, CrossGroupFallbackEnabled: true}})
+		fresh = svc.recheckSelectedOpenAIAccountFromDB(WithSimpleGroupPool(ctx, SimpleGroupPoolFallback), &grouped, groupID, PlatformOpenAI, "gpt-5.1", false, "")
 		require.NotNil(t, fresh)
 		require.Equal(t, grouped.ID, fresh.ID)
 	}
@@ -2447,8 +2407,8 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyBusyKeepsS
 
 	concurrencyCache := schedulerTestConcurrencyCache{
 		acquireResults: map[int64]bool{
-			21001: false, // sticky 账号已满
-			21002: true,  // 若回退负载均衡会命中该账号（本测试要求不能切换）
+			21001: false,
+			21002: true,
 		},
 		waitCounts: map[int64]int{
 			21001: 999,
@@ -3056,7 +3016,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_RequiredWSV2_SkipsStick
 	}
 	cfg := newSchedulerTestOpenAIWSV2Config()
 
-	// 构造“HTTP-only 账号负载更低”的场景，验证 required transport 会强制过滤。
 	concurrencyCache := schedulerTestConcurrencyCache{
 		loadMap: map[int64]*AccountLoadInfo{
 			2201: {AccountID: 2201, LoadRate: 0, WaitingCount: 0},
@@ -3243,7 +3202,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LoadBalanceTopKFallback
 			3003: {AccountID: 3003, LoadRate: 10, WaitingCount: 0},
 		},
 		acquireResults: map[int64]bool{
-			3003: false, // top1 失败，必须回退到 top-K 的下一候选
+			3003: false,
 			3002: true,
 		},
 	}
@@ -3279,10 +3238,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LoadBalanceTopKFallback
 	}
 }
 
-// Regression: TopK initial filter must drop quota-auto-paused accounts. Otherwise
-// the candidate pool is filled with paused accounts, healthy accounts fall outside
-// TopK, and the scheduler returns "no available accounts" even though healthy ones
-// exist.
 func TestOpenAIGatewayService_SelectAccountWithScheduler_LoadBalanceTopKExcludesQuotaPaused(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(110)
@@ -3312,7 +3267,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LoadBalanceTopKExcludes
 	}
 
 	cfg := &config.Config{}
-	cfg.Gateway.OpenAIWS.LBTopK = 1 // TopK=1 makes the bug fatal: paused account would crowd out the healthy one entirely
+	cfg.Gateway.OpenAIWS.LBTopK = 1
 	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 0.4
 	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Load = 1.0
 	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Queue = 1.0
@@ -3350,8 +3305,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LoadBalanceTopKExcludes
 	require.NotNil(t, selection.Account)
 	require.Equal(t, int64(37002), selection.Account.ID)
 	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
-	// Only the healthy account should ever enter the candidate pool; the paused one
-	// must be filtered out at the initial-filter stage.
 	require.Equal(t, 1, decision.CandidateCount)
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
@@ -3599,7 +3552,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LoadBalanceDistributesA
 		}
 	}
 
-	// 多 session 应该能打散到多个账号，避免“恒定单账号命中”。
 	require.GreaterOrEqual(t, len(selected), 2)
 }
 
@@ -3681,7 +3633,6 @@ func TestClamp01_AllBranches(t *testing.T) {
 
 func TestCalcLoadSkewByMoments_Branches(t *testing.T) {
 	require.Equal(t, 0.0, calcLoadSkewByMoments(1, 1, 1))
-	// variance < 0 分支：sumSquares/count - mean^2 为负值时应钳制为 0。
 	require.Equal(t, 0.0, calcLoadSkewByMoments(1, 0, 2))
 	require.GreaterOrEqual(t, calcLoadSkewByMoments(6, 20, 3), 0.0)
 }
@@ -3811,7 +3762,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedFallbackS
 			GroupIDs:    []int64{groupID},
 		},
 		{
-			// 会话粘连绑定指向的账号已被移出请求分组（绑定 TTL 内账号改组的场景）。
 			ID:          38002,
 			Platform:    PlatformOpenAI,
 			Type:        AccountTypeAPIKey,
@@ -3857,13 +3807,11 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedFallbackS
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotNil(t, selection.Account)
-	// 组内唯一候选 38001 满并发：必须返回其等待计划，绝不能把请求泄漏到组外的粘连账号 38002。
 	require.Equal(t, int64(38001), selection.Account.ID)
 	require.False(t, selection.Acquired)
 	require.NotNil(t, selection.WaitPlan)
 	require.Equal(t, int64(38001), selection.WaitPlan.AccountID)
 	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
-	// 失效的粘连绑定应被清理，避免后续请求反复走同一条泄漏路径。
 	require.Positive(t, cache.deletedSessions["openai:session_weighted_out_of_group"])
 }
 
@@ -3874,7 +3822,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SubscriptionPriorityWai
 	groupID := int64(101091)
 	accounts := []Account{
 		{
-			// 订阅账号：支持 compact，但并发已满（busy-but-waitable）。
 			ID:          38011,
 			Platform:    PlatformOpenAI,
 			Type:        AccountTypeOAuth,
@@ -3887,7 +3834,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SubscriptionPriorityWai
 			Extra:       map[string]any{"openai_compact_supported": true},
 		},
 		{
-			// 常规账号：明确不支持 compact，无法服务本次请求。
 			ID:          38012,
 			Platform:    PlatformOpenAI,
 			Type:        AccountTypeAPIKey,
@@ -3920,7 +3866,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SubscriptionPriorityWai
 		OpenAIUpstreamTransportAny,
 		true,
 	)
-	// 常规池无可用候选时，忙碌的订阅账号应产生等待计划，而不是直接返回 no available accounts。
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotNil(t, selection.Account)
@@ -3941,9 +3886,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LegacyAccountModelRoute
 		Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 10,
 		GroupIDs:    []int64{groupID},
 		Credentials: map[string]any{"model_mapping": map[string]any{"team-alias": "gpt-5.1"}},
-		// WS transport must be resolvable for the websocket sub-case so the
-		// ownership filter, not transport admission, is the behavior under test.
-		Extra: map[string]any{"responses_websockets_v2_enabled": true},
+		Extra:       map[string]any{"responses_websockets_v2_enabled": true},
 	}
 	nonOwner := Account{
 		ID: 371032, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,

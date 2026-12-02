@@ -143,7 +143,8 @@ func solToolsTestAccounts(supported ...bool) []service.Account {
 	accounts := make([]service.Account, 0, len(supported))
 	for i, value := range supported {
 		accounts = append(accounts, service.Account{
-			ID: int64(i + 1), Name: fmt.Sprintf("responses-account-%d", i+1),
+			GroupIDs: []int64{3132},
+			ID:       int64(i + 1), Name: fmt.Sprintf("responses-account-%d", i+1),
 			Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
 			Status: service.StatusActive, Schedulable: true, Priority: i,
 			Credentials: map[string]any{

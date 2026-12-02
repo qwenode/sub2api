@@ -106,75 +106,59 @@ type SettingRepository interface {
 	Delete(ctx context.Context, key string) error
 }
 
-// DefaultSubscriptionGroupReader validates group references used by default subscriptions.
 type DefaultSubscriptionGroupReader interface {
 	GetByID(ctx context.Context, id int64) (*Group, error)
 }
 
-// WebSearchManagerBuilder creates a websearch.Manager from config (injected by infra layer).
-// proxyURLs maps proxy ID to resolved URL for provider-level proxy support.
 type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[int64]string)
 
-// SettingService 系统设置服务
 type SettingService struct {
+	simpleGroupRoutingMu        sync.Mutex
+	simpleGroupRoutingCache     cachedSimpleGroupRoutingPolicy
 	scopedAdminKeyRepo          ScopedAdminKeyRepository
 	settingRepo                 SettingRepository
 	defaultSubGroupReader       DefaultSubscriptionGroupReader
-	proxyRepo                   ProxyRepository // for resolving websearch provider proxy URLs
+	proxyRepo                   ProxyRepository
 	cfg                         *config.Config
-	onUpdate                    func() // Callback when settings are updated (for cache invalidation)
-	version                     string // Application version
+	onUpdate                    func()
+	version                     string
 	webSearchManagerBuilder     WebSearchManagerBuilder
-	antigravityUAVersionCache   atomic.Value // *cachedAntigravityUserAgentVersion
+	antigravityUAVersionCache   atomic.Value
 	antigravityUAVersionSF      singleflight.Group
-	openAICodexUACache          atomic.Value // *cachedOpenAICodexUserAgent
+	openAICodexUACache          atomic.Value
 	openAICodexUASF             singleflight.Group
-	openAICodexVersionCache     atomic.Value // *cachedOpenAICodexClientVersion
+	openAICodexVersionCache     atomic.Value
 	openAICodexVersionSF        singleflight.Group
-	claudeCodeVersionCache      atomic.Value // *cachedClaudeCodeClientVersion
+	claudeCodeVersionCache      atomic.Value
 	claudeCodeVersionSF         singleflight.Group
-	codexRestrictionPolicyCache atomic.Value // *cachedCodexRestrictionPolicy
+	codexRestrictionPolicyCache atomic.Value
 	codexRestrictionPolicySF    singleflight.Group
 
 	cyberSessionBlockRuntimeMu    sync.Mutex
-	cyberSessionBlockRuntimeCache atomic.Value // *cachedCyberSessionBlockRuntime
+	cyberSessionBlockRuntimeCache atomic.Value
 	cyberSessionBlockRuntimeSF    singleflight.Group
 
-	// panelRateLimitCache 面板 API 限流配置进程内缓存（*cachedPanelRateLimitSettings）。
-	// 面板每个认证请求都会读取，禁止在热路径上直接访问 DB。
 	panelRateLimitCache atomic.Value
 	panelRateLimitSF    singleflight.Group
 
-	// registrationEmailBlacklistCache 精确邮箱黑名单进程内缓存（*registrationEmailBlacklistIndex，60s TTL）。
-	// 公开的注册与发码接口每次请求都会读取，禁止在热路径上直接访问 DB。
-	// registrationEmailBlacklistMu 串行化刷新时的「读 DB + 写缓存」与保存后的写缓存，
-	// 避免进行中的刷新用旧名单覆盖刚保存的名单。
 	registrationEmailBlacklistMu    sync.Mutex
 	registrationEmailBlacklistCache atomic.Value
 	registrationEmailBlacklistSF    singleflight.Group
 
-	// openAIQuotaAutoPauseSettingsCache holds the most recently observed quota auto-pause
-	// settings. GetOpenAIQuotaAutoPauseSettings reads this atomic.Value on the request hot
-	// path without ever blocking on the DB; when the cached entry expires, a background
-	// goroutine refreshes it via openAIQuotaAutoPauseSettingsSF (stale-while-revalidate).
-	// This per-service field also gives tests natural isolation — each SettingService
-	// instance owns its own cache, no shared package-level state.
-	openAIQuotaAutoPauseSettingsCache atomic.Value // *cachedOpenAIQuotaAutoPauseSettings
+	openAIQuotaAutoPauseSettingsCache atomic.Value
 	openAIQuotaAutoPauseSettingsSF    singleflight.Group
-	openAIAPIKeyHealthBreakerCache    atomic.Value // *cachedOpenAIAPIKeyHealthBreakerSettings
+	openAIAPIKeyHealthBreakerCache    atomic.Value
 
 	channelMonitorRuntimeListenersMu sync.Mutex
 	channelMonitorRuntimeListeners   []func()
 }
 
-// DefaultPlatformQuotaSetting 单 platform 三档限额（nil = 沿用上层；0 = 显式禁用；>0 = 上限）
 type DefaultPlatformQuotaSetting struct {
 	DailyLimitUSD   *float64 `json:"daily"`
 	WeeklyLimitUSD  *float64 `json:"weekly"`
 	MonthlyLimitUSD *float64 `json:"monthly"`
 }
 
-// HasAnyLimit 报告是否至少配置了一档限额（0 也算配置）。nil receiver 视为未配置。
 func (q *DefaultPlatformQuotaSetting) HasAnyLimit() bool {
 	return q != nil && (q.DailyLimitUSD != nil || q.WeeklyLimitUSD != nil || q.MonthlyLimitUSD != nil)
 }
@@ -185,7 +169,7 @@ type ProviderDefaultGrantSettings struct {
 	Subscriptions    []DefaultSubscriptionSetting
 	GrantOnSignup    bool
 	GrantOnFirstBind bool
-	PlatformQuotas   map[string]*DefaultPlatformQuotaSetting // key = platform name
+	PlatformQuotas   map[string]*DefaultPlatformQuotaSetting
 }
 
 type AuthSourceDefaultSettings struct {
@@ -200,15 +184,13 @@ type AuthSourceDefaultSettings struct {
 }
 
 type authSourceDefaultKeySet struct {
-	// source 是 auth source 标识（如 "email"、"github"），仅用于 parse 时
-	// slog.Warn 诊断输出，不再参与 key 拼接（platformQuotas 字段已存完整 key）。
 	source           string
 	balance          string
 	concurrency      string
 	subscriptions    string
 	grantOnSignup    string
 	grantOnFirstBind string
-	platformQuotas   string // SettingKeyAuthSourcePlatformQuotas(source)
+	platformQuotas   string
 }
 
 var (
@@ -298,7 +280,6 @@ const (
 	defaultLoginAgreementDate    = "2026-03-31"
 )
 
-// NewSettingService 创建系统设置服务实例
 func NewSettingService(settingRepo SettingRepository, cfg *config.Config) *SettingService {
 	return &SettingService{
 		settingRepo: settingRepo,
@@ -306,12 +287,10 @@ func NewSettingService(settingRepo SettingRepository, cfg *config.Config) *Setti
 	}
 }
 
-// SetDefaultSubscriptionGroupReader injects an optional group reader for default subscription validation.
 func (s *SettingService) SetDefaultSubscriptionGroupReader(reader DefaultSubscriptionGroupReader) {
 	s.defaultSubGroupReader = reader
 }
 
-// SetProxyRepository injects a proxy repo for resolving websearch provider proxy URLs.
 func (s *SettingService) SetProxyRepository(repo ProxyRepository) {
 	s.proxyRepo = repo
 }
@@ -360,8 +339,6 @@ func (s *SettingService) LoadForwardedClientIPSettings(ctx context.Context) erro
 	}
 	if values[settingKeyForwardedClientIPModeV2] != "true" {
 		updates[settingKeyForwardedClientIPModeV2] = "true"
-		// Before this migration, new installations persisted false by default.
-		// Restore compatibility only when no trusted-proxy policy was configured.
 		if headersErr == nil && hasStoredValue && !enabled && !s.cfg.Server.TrustedProxiesConfigured {
 			enabled = true
 			updates[SettingKeyAPIKeyACLTrustForwardedIP] = "true"
@@ -378,7 +355,6 @@ func (s *SettingService) LoadForwardedClientIPSettings(ctx context.Context) erro
 	return headersErr
 }
 
-// GetAllSettings 获取所有系统设置
 func (s *SettingService) GetAllSettings(ctx context.Context) (*SystemSettings, error) {
 	settings, err := s.settingRepo.GetAll(ctx)
 	if err != nil {
@@ -388,16 +364,10 @@ func (s *SettingService) GetAllSettings(ctx context.Context) (*SystemSettings, e
 	return s.parseSettings(settings), nil
 }
 
-// SetOnUpdateCallback sets a callback function to be called when settings are updated
-// This is used for cache invalidation (e.g., HTML cache in frontend server)
 func (s *SettingService) SetOnUpdateCallback(callback func()) {
 	s.onUpdate = callback
 }
 
-// SubscribeChannelMonitorRuntime registers a listener that is invoked after
-// settings are successfully persisted (and process caches refreshed).
-// Used by ChannelMonitorRunner / ChannelMonitorV2Aggregator for immediate
-// mode flips without waiting for poll intervals.
 func (s *SettingService) SubscribeChannelMonitorRuntime(listener func()) (unsubscribe func()) {
 	if s == nil || listener == nil {
 		return func() {}
@@ -432,7 +402,7 @@ func (s *SettingService) notifyChannelMonitorRuntimeListeners() {
 		func(fn func()) {
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					_ = recovered // keep settings path healthy
+					_ = recovered
 				}
 			}()
 			fn()
@@ -440,12 +410,10 @@ func (s *SettingService) notifyChannelMonitorRuntimeListeners() {
 	}
 }
 
-// SetVersion sets the application version for injection into public settings
 func (s *SettingService) SetVersion(version string) {
 	s.version = version
 }
 
-// getStringOrDefault 获取字符串值或默认值
 func (s *SettingService) getStringOrDefault(settings map[string]string, key, defaultValue string) string {
 	if value, ok := settings[key]; ok && value != "" {
 		return value
