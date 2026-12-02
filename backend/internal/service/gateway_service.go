@@ -668,6 +668,12 @@ type UpstreamFailoverError struct {
 	ClientStatusCode         int
 	ClientMessage            string
 	StreamFailedFrame        *OpenAIStreamFailedFrame
+	// ConnectionResetBeforeOutput marks a connection reset/EOF observed after the
+	// upstream connection was established and before any byte reached the client.
+	// The request body is replayable, so it may be retried once on the same
+	// account over a fresh connection; the reset is not an account failure and
+	// must not trigger sticky-session escape or a schedule-result failure.
+	ConnectionResetBeforeOutput bool
 }
 
 func (e *UpstreamFailoverError) Error() string {
