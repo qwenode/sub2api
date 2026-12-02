@@ -4970,6 +4970,29 @@
               </p>
             </div>
             <div class="space-y-5 p-6">
+              <div v-if="authStore.isSimpleMode" class="border-b border-gray-100 pb-5 dark:border-dark-700">
+                <div class="flex items-center justify-between gap-6">
+                  <div class="min-w-0">
+                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                      {{ t("admin.settings.scheduling.crossGroupFallback") }}
+                    </label>
+                    <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.scheduling.crossGroupFallbackHint") }}
+                    </p>
+                  </div>
+                  <Toggle
+                    v-model="form.simple_mode_cross_group_fallback_enabled"
+                    data-testid="simple-cross-group-fallback-toggle"
+                    :aria-label="t('admin.settings.scheduling.crossGroupFallback')"
+                  />
+                </div>
+                <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t(form.simple_mode_cross_group_fallback_enabled ? "admin.settings.scheduling.crossGroupFallbackOn" : "admin.settings.scheduling.crossGroupFallbackOff") }}
+                </p>
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t("admin.settings.scheduling.crossGroupFallbackEffect") }}
+                </p>
+              </div>
               <div class="flex items-center justify-between">
                 <div>
                   <label
@@ -9019,6 +9042,7 @@ import { affiliatesAPI, type AffiliateAdminEntry, type SimpleUser as AffiliateSi
 import { extractApiErrorMessage, extractI18nErrorMessage } from "@/utils/apiError";
 import { formatBalanceRechargeMultiplier } from "@/utils/rechargeBonus";
 import { useAppStore } from "@/stores";
+import { useAuthStore } from "@/stores/auth";
 import { useAdminSettingsStore } from "@/stores/adminSettings";
 import { normalizeVisibleMethod } from "@/components/payment/paymentFlow";
 import {
@@ -9036,6 +9060,7 @@ import {
 
 const { t, locale } = useI18n();
 const appStore = useAppStore();
+const authStore = useAuthStore();
 // 关闭 step-up 开关是敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 码重试
 const settingsStepUp = useStepUp();
 const adminSettingsStore = useAdminSettingsStore();
@@ -9964,6 +9989,7 @@ const form = reactive<SettingsForm>({
   max_claude_code_version: "",
   // 分组隔离
   allow_ungrouped_key_scheduling: false,
+  simple_mode_cross_group_fallback_enabled: false,
   openai_low_upstream_rate_priority_enabled: false,
   openai_oauth_scheduling_rate_multiplier: 1,
   openai_advanced_scheduler_enabled: false,
@@ -11625,6 +11651,9 @@ async function saveSettings() {
       min_claude_code_version: form.min_claude_code_version,
       max_claude_code_version: form.max_claude_code_version,
       allow_ungrouped_key_scheduling: form.allow_ungrouped_key_scheduling,
+      ...(authStore.isSimpleMode ? {
+        simple_mode_cross_group_fallback_enabled: form.simple_mode_cross_group_fallback_enabled,
+      } : {}),
       openai_ttft_mode:
         form.openai_ttft_mode === "visible" ? "visible" : "semantic",
       enable_fingerprint_unification: form.enable_fingerprint_unification,

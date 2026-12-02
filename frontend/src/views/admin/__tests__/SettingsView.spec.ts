@@ -80,6 +80,9 @@ const {
 }));
 
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
+const authState = vi.hoisted(() => ({ isSimpleMode: false }));
+vi.mock("@/stores/auth", () => ({ useAuthStore: () => authState }));
+beforeEach(() => { authState.isSimpleMode = false; });
 
 vi.mock("@/api", () => ({
   adminAPI: {
@@ -466,6 +469,7 @@ const baseSettingsResponse = {
   min_claude_code_version: "",
   max_claude_code_version: "",
   allow_ungrouped_key_scheduling: false,
+  simple_mode_cross_group_fallback_enabled: false,
   openai_ttft_mode: "semantic",
   enable_fingerprint_unification: true,
   enable_metadata_passthrough: false,
@@ -723,6 +727,65 @@ describe("admin SettingsView payment visible method controls", () => {
     });
     fetchPublicSettings.mockResolvedValue(undefined);
     adminSettingsFetch.mockResolvedValue(undefined);
+  });
+
+  it("shows simple group fallback disabled by default and saves both boolean values", async () => {
+    authState.isSimpleMode = true;
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    const toggle = wrapper.get<HTMLInputElement>('[data-testid="simple-cross-group-fallback-toggle"]');
+    expect(toggle.element.checked).toBe(false);
+    await toggle.setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ simple_mode_cross_group_fallback_enabled: true }));
+    await toggle.setValue(false);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ simple_mode_cross_group_fallback_enabled: false }));
+    wrapper.unmount();
+  });
+
+  it("loads the saved fallback value and uses the value returned after saving", async () => {
+    authState.isSimpleMode = true;
+    getSettings.mockResolvedValue({ ...baseSettingsResponse, simple_mode_cross_group_fallback_enabled: true });
+    updateSettings.mockResolvedValue({ ...baseSettingsResponse, simple_mode_cross_group_fallback_enabled: false });
+    const wrapper = mountView();
+    await flushPromises();
+    const toggle = wrapper.get<HTMLInputElement>('[data-testid="simple-cross-group-fallback-toggle"]');
+    expect(toggle.element.checked).toBe(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(toggle.element.checked).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("hides fallback in standard mode and omits it from other settings updates", async () => {
+    getSettings.mockResolvedValue({ ...baseSettingsResponse, simple_mode_cross_group_fallback_enabled: true });
+    const wrapper = mountView();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="simple-cross-group-fallback-toggle"]').exists()).toBe(false);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("simple_mode_cross_group_fallback_enabled");
+    wrapper.unmount();
+  });
+
+  it("keeps the pending fallback input and shows an error when saving fails", async () => {
+    authState.isSimpleMode = true;
+    updateSettings.mockRejectedValue(new Error("save failed"));
+    const wrapper = mountView();
+    await flushPromises();
+    const toggle = wrapper.get<HTMLInputElement>('[data-testid="simple-cross-group-fallback-toggle"]');
+    await toggle.setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(toggle.element.checked).toBe(true);
+    expect(showError).toHaveBeenCalled();
+    expect(showSuccess).not.toHaveBeenCalled();
+    wrapper.unmount();
   });
 
   it("loads and saves the open button visibility for each custom menu", async () => {
