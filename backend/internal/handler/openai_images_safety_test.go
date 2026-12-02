@@ -42,6 +42,7 @@ func runOpenAIImagesWithUpstream(t *testing.T, status int, upstreamBody string) 
 	gin.SetMode(gin.TestMode)
 	groupID := int64(8992)
 	accountRepo := openAIImagesFailoverAccountRepo{accounts: []service.Account{{
+		GroupIDs:    []int64{groupID},
 		ID:          1,
 		Name:        "image-apikey",
 		Platform:    service.PlatformOpenAI,

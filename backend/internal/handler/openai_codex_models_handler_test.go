@@ -137,6 +137,7 @@ func TestCodexModelsAppliesLocalFiltersBeforeClientETag(t *testing.T) {
 	groupID := int64(43)
 	repo := &codexModelsFailoverAccountRepo{accounts: []service.Account{
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          1,
 			Name:        "custom-openai",
 			Platform:    service.PlatformOpenAI,
@@ -206,6 +207,7 @@ func TestCodexModelsAPIKeyCacheDoesNotLeakGroupFilters(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &codexModelsFailoverAccountRepo{accounts: []service.Account{
 		{
+			GroupIDs:    []int64{91, 92},
 			ID:          1,
 			Name:        "shared-api-key",
 			Platform:    service.PlatformOpenAI,
@@ -297,6 +299,7 @@ func TestCodexModelsSupplementsConfiguredModelsWithUnmappedAccountDefaults(t *te
 	groupID := int64(44)
 	repo := &codexModelsFailoverAccountRepo{accounts: []service.Account{
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          1,
 			Name:        "ark-compatible",
 			Platform:    service.PlatformOpenAI,
@@ -314,6 +317,7 @@ func TestCodexModelsSupplementsConfiguredModelsWithUnmappedAccountDefaults(t *te
 			},
 		},
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          2,
 			Name:        "chatgpt-oauth",
 			Platform:    service.PlatformOpenAI,
@@ -366,11 +370,13 @@ func TestCodexModelsUnmappedParentAndSparkShadowHonorCustomListAndETag(t *testin
 	parentID := int64(1)
 	repo := &codexModelsFailoverAccountRepo{accounts: []service.Account{
 		{
-			ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			GroupIDs: []int64{45},
+			ID:       parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
 			Status: service.StatusActive, Schedulable: true,
 		},
 		{
-			ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			GroupIDs: []int64{45},
+			ID:       2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
 			Status: service.StatusActive, Schedulable: true,
 			ParentAccountID: &parentID, QuotaDimension: "spark",
 			Credentials: map[string]any{"model_mapping": map[string]any{sparkModel: sparkModel}},
@@ -445,7 +451,6 @@ func TestCodexModelsFailsOverFromRetryableUpstreamStatus(t *testing.T) {
 	}
 }
 
-// Scenario: an API-key upstream without /models is excluded only for this discovery request.
 func TestCodexModelsFailsOverWhenAPIKeyModelsEndpointIsUnavailable(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -578,6 +583,7 @@ func newCodexModelsFailoverTestHandlerWithAccountCount(firstStatus, accountCount
 	accounts := make([]service.Account, 0, accountCount)
 	for i := 1; i <= accountCount; i++ {
 		accounts = append(accounts, service.Account{
+			GroupIDs:    []int64{groupID},
 			ID:          int64(i),
 			Name:        fmt.Sprintf("upstream-%d", i),
 			Platform:    service.PlatformOpenAI,
@@ -689,9 +695,6 @@ func equalInt64Slices(got, want []int64) bool {
 	return true
 }
 
-// --- 固定账号 manifest 模式 ---
-
-// codexModelsPinnedHTTPUpstream 按账号返回不同 manifest/状态的测试上游。
 type codexModelsPinnedHTTPUpstream struct {
 	service.HTTPUpstream
 	mu       sync.Mutex
@@ -754,7 +757,10 @@ func newPinnedCodexAccount(id int64, status string, schedulable bool, rateLimite
 	return account
 }
 
-func newPinnedCodexTestHandler(accounts []service.Account, upstream *codexModelsPinnedHTTPUpstream, maxSwitches int) *OpenAIGatewayHandler {
+func newPinnedCodexTestHandler(groupID int64, accounts []service.Account, upstream *codexModelsPinnedHTTPUpstream, maxSwitches int) *OpenAIGatewayHandler {
+	for i := range accounts {
+		accounts[i].GroupIDs = []int64{groupID}
+	}
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	gatewayService := service.NewOpenAIGatewayService(
@@ -771,8 +777,6 @@ func performPinnedCodexModelsRequest(t *testing.T, handler *OpenAIGatewayHandler
 }
 
 func TestCodexModelsPinnedAccountsMergeUnionWithoutScheduler(t *testing.T) {
-	// 账号 1 优先级最高（调度器会先选它）；固定配置只用 2、3，
-	// 返回并集且不打账号 1，即可证明没有经过调度器。
 	accounts := []service.Account{
 		newPinnedCodexAccount(1, service.StatusActive, true, false),
 		newPinnedCodexAccount(2, service.StatusActive, true, false),
@@ -783,7 +787,7 @@ func TestCodexModelsPinnedAccountsMergeUnionWithoutScheduler(t *testing.T) {
 		2: `{"models":[{"slug":"model-a"}]}`,
 		3: `{"models":[{"slug":"model-a"},{"slug":"model-c"}]}`,
 	}}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(77, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       77,
 		Platform: service.PlatformOpenAI,
@@ -801,22 +805,22 @@ func TestCodexModelsPinnedAccountsMergeUnionWithoutScheduler(t *testing.T) {
 
 func TestCodexModelsPinnedAccountsUseRateLimitedAccountAndSkipUnavailable(t *testing.T) {
 	accounts := []service.Account{
-		newPinnedCodexAccount(2, service.StatusActive, true, true),    // 限流中：仍被使用
-		newPinnedCodexAccount(3, service.StatusActive, false, false),  // 调度开关关闭：跳过
-		newPinnedCodexAccount(4, service.StatusDisabled, true, false), // 停用：跳过
-		newPinnedCodexAccount(5, service.StatusActive, true, false),   // 正常
+		newPinnedCodexAccount(2, service.StatusActive, true, true),
+		newPinnedCodexAccount(3, service.StatusActive, false, false),
+		newPinnedCodexAccount(4, service.StatusDisabled, true, false),
+		newPinnedCodexAccount(5, service.StatusActive, true, false),
 	}
 	upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{
 		2: `{"models":[{"slug":"from-rate-limited"}]}`,
 		5: `{"models":[{"slug":"model-five"}]}`,
 	}}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(78, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       78,
 		Platform: service.PlatformOpenAI,
 		CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
 			Enabled:    true,
-			AccountIDs: []int64{2, 3, 4, 5, 99}, // 99 不在分组：跳过
+			AccountIDs: []int64{2, 3, 4, 5, 99},
 		},
 	}
 
@@ -835,7 +839,7 @@ func TestCodexModelsPinnedAccountsPartialFailureStillSucceeds(t *testing.T) {
 		bodies:   map[int64]string{2: `{"models":[{"slug":"model-a"}]}`},
 		statuses: map[int64]int{3: http.StatusServiceUnavailable},
 	}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(79, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       79,
 		Platform: service.PlatformOpenAI,
@@ -855,7 +859,7 @@ func TestCodexModelsPinnedAccountsAllUnavailableReturns503ByDefault(t *testing.T
 		newPinnedCodexAccount(2, service.StatusActive, false, false),
 	}
 	upstream := &codexModelsPinnedHTTPUpstream{}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(80, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       80,
 		Platform: service.PlatformOpenAI,
@@ -879,7 +883,7 @@ func TestCodexModelsPinnedAccountsAllFailedReturnsUpstreamError(t *testing.T) {
 		2: http.StatusServiceUnavailable,
 		3: http.StatusGatewayTimeout,
 	}}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(81, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       81,
 		Platform: service.PlatformOpenAI,
@@ -895,7 +899,6 @@ func TestCodexModelsPinnedAccountsAllFailedReturnsUpstreamError(t *testing.T) {
 }
 
 func TestCodexModelsPinnedAccountsFallbackToScheduler(t *testing.T) {
-	// 固定账号 2 不可用且回退开启：跌入调度器，选中优先级最高的账号 1。
 	accounts := []service.Account{
 		newPinnedCodexAccount(1, service.StatusActive, true, false),
 		newPinnedCodexAccount(2, service.StatusActive, false, false),
@@ -903,7 +906,7 @@ func TestCodexModelsPinnedAccountsFallbackToScheduler(t *testing.T) {
 	upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{
 		1: `{"models":[{"slug":"from-scheduler"}]}`,
 	}}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(82, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       82,
 		Platform: service.PlatformOpenAI,
@@ -929,7 +932,7 @@ func TestCodexModelsPinnedAccountsFallbackToSchedulerOnAllFailed(t *testing.T) {
 		bodies:   map[int64]string{1: `{"models":[{"slug":"from-scheduler"}]}`},
 		statuses: map[int64]int{2: http.StatusServiceUnavailable},
 	}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(83, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       83,
 		Platform: service.PlatformOpenAI,
@@ -954,7 +957,7 @@ func TestCodexModelsPinnedAccountsStillApplyCustomModelsListFilter(t *testing.T)
 		2: `{"models":[{"slug":"model-a"}]}`,
 		3: `{"models":[{"slug":"model-b"}]}`,
 	}}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(84, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       84,
 		Platform: service.PlatformOpenAI,
@@ -982,7 +985,7 @@ func TestCodexModelsPinnedAccountsETagMatchReturns304(t *testing.T) {
 		2: `{"models":[{"slug":"model-a"}]}`,
 		3: `{"models":[{"slug":"model-c"}]}`,
 	}}
-	handler := newPinnedCodexTestHandler(accounts, upstream, 3)
+	handler := newPinnedCodexTestHandler(85, accounts, upstream, 3)
 	group := &service.Group{
 		ID:       85,
 		Platform: service.PlatformOpenAI,
@@ -1010,7 +1013,7 @@ func TestCodexModelsDiscoveryProjectsWildcardMappingWithoutAllowlist(t *testing.
 			upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{
 				1: `{"models":[{"slug":"gpt-5.4"},{"slug":"blocked"},{"slug":"codex-auto-review"},{"slug":"gpt-image-2"}]}`,
 			}}
-			handler := newPinnedCodexTestHandler([]service.Account{account}, upstream, 3)
+			handler := newPinnedCodexTestHandler(84, []service.Account{account}, upstream, 3)
 			group := &service.Group{ID: 84, Platform: service.PlatformOpenAI,
 				ModelAllowlist: service.GroupModelAllowlist{Models: []string{"blocked"}},
 			}

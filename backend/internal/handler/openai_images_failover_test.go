@@ -92,6 +92,7 @@ func TestOpenAIGatewayHandlerImages_ServerErrorFailsOverAndReturnsClearErrorWhen
 	groupID := int64(3130)
 	accounts := []service.Account{
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          1,
 			Name:        "image-account-1",
 			Platform:    service.PlatformOpenAI,
@@ -103,6 +104,7 @@ func TestOpenAIGatewayHandlerImages_ServerErrorFailsOverAndReturnsClearErrorWhen
 			Credentials: map[string]any{"access_token": "token-1"},
 		},
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          2,
 			Name:        "image-account-2",
 			Platform:    service.PlatformOpenAI,

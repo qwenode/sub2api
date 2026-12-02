@@ -32,8 +32,6 @@ const (
 		`data: {"type":"response.completed","response":{"id":"resp_pc","object":"response","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}` + "\n\n"
 )
 
-// preContentFailoverUpstream hands each upstream request to respond, which
-// gets the 1-based call number.
 type preContentFailoverUpstream struct {
 	service.HTTPUpstream
 	mu      sync.Mutex
@@ -62,8 +60,6 @@ func preContentSSEResponse(body io.ReadCloser) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: body}
 }
 
-// preContentStallThenFail stalls past one keepalive tick after the first event
-// and then fails with failed.
 func preContentStallThenFail(failed string) *http.Response {
 	pr, pw := io.Pipe()
 	go func() {
@@ -90,7 +86,8 @@ func preContentAccounts(count int) []service.Account {
 	accounts := make([]service.Account, 0, count)
 	for i := 0; i < count; i++ {
 		accounts = append(accounts, service.Account{
-			ID: int64(9201 + i), Name: "openai-apikey", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			GroupIDs: []int64{9101},
+			ID:       int64(9201 + i), Name: "openai-apikey", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
 			Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: i + 1,
 			Credentials: map[string]any{"api_key": "sk-test", "base_url": "http://upstream.example"},
 		})
@@ -158,8 +155,6 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 	return rec, upstream
 }
 
-// requireEndsWithSSEError checks that a response already committed as SSE ends
-// with an Anthropic error event and never carries a bare JSON line.
 func requireEndsWithSSEError(t *testing.T, body string) {
 	t.Helper()
 	lastEvent := body[strings.LastIndex(strings.TrimRight(body, "\n"), "\n\n")+2:]
@@ -251,9 +246,6 @@ func newFailedFrameCodeRule(code string) *service.ErrorPassthroughService {
 	return service.NewErrorPassthroughService(&errorPassthroughRepoStub{rules: []*model.ErrorPassthroughRule{rule}}, nil)
 }
 
-// A failed frame that triggers a failover is no longer written in-band, so its
-// passthrough rule has to apply once the failover is exhausted. The rule is
-// keyed on the frame's own code, which the generic failover envelope lacks.
 func TestOpenAIMessagesFailoverExhaustedAppliesFailedFrameRule(t *testing.T) {
 	rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
 		accounts:    preContentAccounts(1),
@@ -284,8 +276,6 @@ func requireFailedFrameRuleJSON(t *testing.T, rec *httptest.ResponseRecorder) {
 	require.Equal(t, "Rate limit reached for gpt-5.4", gjson.Get(body, "error.message").String(), "body: %q", body)
 }
 
-// The failed frame is the first event of the stream, so it triggers the
-// failover before any output and used to reach the generic mapping unchecked.
 func TestOpenAIMessagesFirstEventFailedFrameExhaustedAppliesRule(t *testing.T) {
 	rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
 		accounts:    preContentAccounts(1),
@@ -313,8 +303,6 @@ func TestOpenAIMessagesNonStreamFailedFrameExhaustedAppliesRule(t *testing.T) {
 	requireFailedFrameRuleJSON(t, rec)
 }
 
-// A failover triggered by an HTTP status keeps the built-in exhaustion mapping:
-// no passthrough rule is looked up for it.
 func TestOpenAIMessagesHTTPStatusFailoverExhaustedIgnoresPassthroughRule(t *testing.T) {
 	rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
 		accounts:    preContentAccounts(1),

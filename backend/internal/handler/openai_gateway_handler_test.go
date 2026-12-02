@@ -74,23 +74,19 @@ func TestOpenAIHandleStreamingAwareError_JSONEscaping(t *testing.T) {
 
 			body := w.Body.String()
 
-			// 验证 SSE 格式：event: error\ndata: {JSON}\n\n
 			assert.True(t, strings.HasPrefix(body, "event: error\n"), "应以 'event: error\\n' 开头")
 			assert.True(t, strings.HasSuffix(body, "\n\n"), "应以 '\\n\\n' 结尾")
 
-			// 提取 data 部分
 			lines := strings.Split(strings.TrimSuffix(body, "\n\n"), "\n")
 			require.Len(t, lines, 2, "应有 event 行和 data 行")
 			dataLine := lines[1]
 			require.True(t, strings.HasPrefix(dataLine, "data: "), "第二行应以 'data: ' 开头")
 			jsonStr := strings.TrimPrefix(dataLine, "data: ")
 
-			// 验证 JSON 合法性
 			var parsed map[string]any
 			err := json.Unmarshal([]byte(jsonStr), &parsed)
 			require.NoError(t, err, "JSON 应能被成功解析，原始 JSON: %s", jsonStr)
 
-			// 验证结构
 			errorObj, ok := parsed["error"].(map[string]any)
 			require.True(t, ok, "应包含 error 对象")
 			assert.Equal(t, tt.errType, errorObj["type"])
@@ -247,7 +243,6 @@ func TestOpenAIHandleStreamingAwareError_NonStreaming(t *testing.T) {
 	h := &OpenAIGatewayHandler{}
 	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "test error", false)
 
-	// 非流式应返回 JSON 响应
 	assert.Equal(t, http.StatusBadGateway, w.Code)
 
 	var parsed map[string]any
@@ -301,10 +296,6 @@ func TestOpenAIEnsureForwardErrorResponse_WritesFallbackWhenNotWritten(t *testin
 	assert.Equal(t, "Upstream request failed", errorObj["message"])
 }
 
-// Writer 已写后 ensureForwardErrorResponse 必须仍然把错误信息以 SSE
-// 形式追加给客户端（streamStarted 强制 true）。
-// 这是 case B 修复：旧实现遇到 Writer.Written 直接 return false，
-// 客户端只能拿到 silent EOF；Codex CLI 报 "stream closed before response.completed"。
 func TestOpenAIEnsureForwardErrorResponse_AppendsSSEAfterWritten(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -316,21 +307,16 @@ func TestOpenAIEnsureForwardErrorResponse_AppendsSSEAfterWritten(t *testing.T) {
 	wrote := h.ensureForwardErrorResponse(c, false)
 
 	require.True(t, wrote, "must attempt to communicate the failure to the client via SSE")
-	// 状态码改不了（headers 已 flush），但 body 应该追加 SSE 错误事件。
 	require.Equal(t, http.StatusTeapot, w.Code)
 	assert.Contains(t, w.Body.String(), "already written")
-	// 非 /responses 路径走 legacy event: error 分支。
 	assert.Contains(t, w.Body.String(), "event: error\n")
 }
 
-// case B 回归测试：/responses 路径，Writer 已被写过（模拟 ping flushed），
-// ensureForwardErrorResponse 必须发 response.failed，让 Codex 收到合规终止事件。
 func TestOpenAIEnsureForwardErrorResponse_ResponsesRouteAfterWrittenEmitsResponseFailed(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, EndpointResponses, nil)
-	// 模拟 ping 已 flush 的状态：Writer 已写过 1 个字节
 	_, _ = c.Writer.WriteString(":\n\n")
 
 	h := &OpenAIGatewayHandler{}
@@ -584,8 +570,6 @@ func TestOpenAIRecoverResponsesPanic_NoPanicNoWrite(t *testing.T) {
 	assert.Equal(t, "", w.Body.String())
 }
 
-// Panic 在已 flush 的 /v1/responses 流中：状态码无法改（已 written），
-// 但 body 应追加 response.failed 让客户端识别为合规截断而不是 silent EOF。
 func TestOpenAIRecoverResponsesPanic_AppendsResponseFailedAfterWritten(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -855,7 +839,6 @@ func TestOpenAIResponses_MissingDependencies_ReturnsServiceUnavailable(t *testin
 		Concurrency: 1,
 	})
 
-	// 故意使用未初始化依赖，验证快速失败而不是崩溃。
 	h := &OpenAIGatewayHandler{}
 	require.NotPanics(t, func() {
 		h.Responses(c)
@@ -1804,7 +1787,6 @@ func TestSetOpenAIClientTransportWS(t *testing.T) {
 	require.Equal(t, service.OpenAIClientTransportWS, service.GetOpenAIClientTransport(c))
 }
 
-// TestOpenAIHandler_GjsonExtraction 验证 gjson 从请求体中提取 model/stream 的正确性
 func TestOpenAIHandler_GjsonExtraction(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1832,31 +1814,25 @@ func TestOpenAIHandler_GjsonExtraction(t *testing.T) {
 	}
 }
 
-// TestOpenAIHandler_GjsonValidation 验证修复后的 JSON 合法性和类型校验
 func TestOpenAIHandler_GjsonValidation(t *testing.T) {
-	// 非法 JSON 被 gjson.ValidBytes 拦截
 	require.False(t, gjson.ValidBytes([]byte(`{invalid json`)))
 
-	// model 为数字 → 类型不是 gjson.String，应被拒绝
 	body := []byte(`{"model":123}`)
 	modelResult := gjson.GetBytes(body, "model")
 	require.True(t, modelResult.Exists())
 	require.NotEqual(t, gjson.String, modelResult.Type)
 
-	// model 为 null → 类型不是 gjson.String，应被拒绝
 	body2 := []byte(`{"model":null}`)
 	modelResult2 := gjson.GetBytes(body2, "model")
 	require.True(t, modelResult2.Exists())
 	require.NotEqual(t, gjson.String, modelResult2.Type)
 
-	// stream 为 string → 类型既不是 True 也不是 False，应被拒绝
 	body3 := []byte(`{"model":"gpt-4","stream":"true"}`)
 	streamResult := gjson.GetBytes(body3, "stream")
 	require.True(t, streamResult.Exists())
 	require.NotEqual(t, gjson.True, streamResult.Type)
 	require.NotEqual(t, gjson.False, streamResult.Type)
 
-	// stream 为 int → 同上
 	body4 := []byte(`{"model":"gpt-4","stream":1}`)
 	streamResult2 := gjson.GetBytes(body4, "stream")
 	require.True(t, streamResult2.Exists())
@@ -1864,9 +1840,7 @@ func TestOpenAIHandler_GjsonValidation(t *testing.T) {
 	require.NotEqual(t, gjson.False, streamResult2.Type)
 }
 
-// TestOpenAIHandler_InstructionsInjection 验证 instructions 的 gjson/sjson 注入逻辑
 func TestOpenAIHandler_InstructionsInjection(t *testing.T) {
-	// 测试 1：无 instructions → 注入
 	body := []byte(`{"model":"gpt-4"}`)
 	existing := gjson.GetBytes(body, "instructions").String()
 	require.Empty(t, existing)
@@ -1874,18 +1848,14 @@ func TestOpenAIHandler_InstructionsInjection(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "test instruction", gjson.GetBytes(newBody, "instructions").String())
 
-	// 测试 2：已有 instructions → 不覆盖
 	body2 := []byte(`{"model":"gpt-4","instructions":"existing"}`)
 	existing2 := gjson.GetBytes(body2, "instructions").String()
 	require.Equal(t, "existing", existing2)
 
-	// 测试 3：空白 instructions → 注入
 	body3 := []byte(`{"model":"gpt-4","instructions":"   "}`)
 	existing3 := strings.TrimSpace(gjson.GetBytes(body3, "instructions").String())
 	require.Empty(t, existing3)
 
-	// 测试 4：sjson.SetBytes 返回错误时不应 panic
-	// 正常 JSON 不会产生 sjson 错误，验证返回值被正确处理
 	validBody := []byte(`{"model":"gpt-4"}`)
 	result, setErr := sjson.SetBytes(validBody, "instructions", "hello")
 	require.NoError(t, setErr)
@@ -1931,14 +1901,12 @@ func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject
 }
 
 type openAIResponsesWSUsageLogCase struct {
-	simpleModeRejectAtRead int64
-	compositeResolver      *service.CompositeRouteResolver
-	accountPlatform        string
-	closeReason            string
-	closeStatus            coderws.StatusCode
-	firstPayload           string
-	// midPayload 在首个 turn 完成后发送（如 session.update），上游桩会为它
-	// 回一个 response.completed，客户端按普通事件读取。
+	simpleModeRejectAtRead    int64
+	compositeResolver         *service.CompositeRouteResolver
+	accountPlatform           string
+	closeReason               string
+	closeStatus               coderws.StatusCode
+	firstPayload              string
 	midPayload                string
 	secondPayload             string
 	userAgent                 *string
@@ -1947,20 +1915,13 @@ type openAIResponsesWSUsageLogCase struct {
 	billingModelSource        string
 	accountModelMapping       map[string]any
 	afterFirstUpstreamRequest func(channelSvc *service.ChannelService) error
-	// group 覆盖 apiKey.Group（分组级模型白名单测试用）；nil 保持原有无分组行为。
-	group *service.Group
-	// apiKeyService 非 nil 时模拟 API Key 认证中间件：连接认证快照经它按
-	// apiKeyCredential 取得，并把其分组放入请求 ctx；handler 也使用它。
-	apiKeyService    *service.APIKeyService
-	apiKeyCredential string
-	// accountRateMultiplier 覆盖账号倍率（利润门测试用）。
-	accountRateMultiplier *float64
-	// firstFrameCloseExpected：首帧即被拒（连接被 1008 关闭），不期待任何响应帧。
-	firstFrameCloseExpected bool
-	// secondTurnCloseExpected：第二个 turn 被拒（连接被 1008 关闭）。
-	secondTurnCloseExpected bool
-	// midFrameCloseExpected：midPayload 被拒（连接被 1008 关闭），帧不到达上游。
-	midFrameCloseExpected bool
+	group                     *service.Group
+	apiKeyService             *service.APIKeyService
+	apiKeyCredential          string
+	accountRateMultiplier     *float64
+	firstFrameCloseExpected   bool
+	secondTurnCloseExpected   bool
+	midFrameCloseExpected     bool
 }
 
 type openAIResponsesWSUsageLogResult struct {
@@ -2204,7 +2165,8 @@ func TestOpenAIResponses_APIKeyPassthroughPool5xxRetriesThenExhaustsMaxSwitches(
 	groupID := int64(4203)
 	accounts := []service.Account{
 		{
-			ID: 9910, Name: "pool-api-key", Platform: service.PlatformOpenAI,
+			GroupIDs: []int64{groupID},
+			ID:       9910, Name: "pool-api-key", Platform: service.PlatformOpenAI,
 			Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 1,
 			Credentials: map[string]any{
 				"api_key":                      "sk-pool",
@@ -2216,7 +2178,8 @@ func TestOpenAIResponses_APIKeyPassthroughPool5xxRetriesThenExhaustsMaxSwitches(
 			Extra: map[string]any{"openai_passthrough": true},
 		},
 		{
-			ID: 9911, Name: "fallback-api-key", Platform: service.PlatformOpenAI,
+			GroupIDs: []int64{groupID},
+			ID:       9911, Name: "fallback-api-key", Platform: service.PlatformOpenAI,
 			Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 2,
 			Credentials: map[string]any{
 				"api_key":  "sk-fallback",
@@ -2304,7 +2267,8 @@ func TestOpenAIResponses_APIKeyPassthroughPoolAuthFailureRetriesThenSwitchesToHe
 			groupID := int64(4203)
 			accounts := []service.Account{
 				{
-					ID: 9910, Name: "pool-api-key", Platform: service.PlatformOpenAI,
+					GroupIDs: []int64{groupID},
+					ID:       9910, Name: "pool-api-key", Platform: service.PlatformOpenAI,
 					Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 1,
 					Credentials: map[string]any{
 						"api_key":                      "sk-pool",
@@ -2316,7 +2280,8 @@ func TestOpenAIResponses_APIKeyPassthroughPoolAuthFailureRetriesThenSwitchesToHe
 					Extra: map[string]any{"openai_passthrough": true},
 				},
 				{
-					ID: 9911, Name: "fallback-api-key", Platform: service.PlatformOpenAI,
+					GroupIDs: []int64{groupID},
+					ID:       9911, Name: "fallback-api-key", Platform: service.PlatformOpenAI,
 					Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 2,
 					Credentials: map[string]any{
 						"api_key":  "sk-fallback",
@@ -2396,7 +2361,8 @@ func TestOpenAIResponses_APIKeyPassthroughSSERateLimitUsesConfiguredPoolRetry(t 
 	groupID := int64(4204)
 	accounts := []service.Account{
 		{
-			ID: 9912, Name: "pool-sse-rate-limit", Platform: service.PlatformOpenAI,
+			GroupIDs: []int64{groupID},
+			ID:       9912, Name: "pool-sse-rate-limit", Platform: service.PlatformOpenAI,
 			Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 1,
 			Credentials: map[string]any{
 				"api_key":                      "sk-pool",
@@ -2577,6 +2543,7 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 	groupID := int64(4202)
 	accounts := []service.Account{
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          9902,
 			Name:        "openai-ws-rate-limited",
 			Platform:    service.PlatformOpenAI,
@@ -2595,6 +2562,7 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 			},
 		},
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          9903,
 			Name:        "openai-ws-healthy",
 			Platform:    service.PlatformOpenAI,
@@ -2824,6 +2792,7 @@ func TestOpenAIResponsesWebSocket_FirstOutputTimeoutWithoutDownstreamReusesClien
 	groupID := int64(4212)
 	accounts := []service.Account{
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          9912,
 			Name:        "openai-ws-first-semantic-timeout",
 			Platform:    service.PlatformOpenAI,
@@ -2839,6 +2808,7 @@ func TestOpenAIResponsesWebSocket_FirstOutputTimeoutWithoutDownstreamReusesClien
 			},
 		},
 		{
+			GroupIDs:    []int64{groupID},
 			ID:          9913,
 			Name:        "openai-ws-failover-healthy",
 			Platform:    service.PlatformOpenAI,
@@ -3040,6 +3010,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 
 	groupID := int64(4201)
 	account := service.Account{
+		GroupIDs:    []int64{groupID},
 		ID:          9901,
 		Name:        "openai-ws-passthrough-usage-e2e",
 		Platform:    service.PlatformOpenAI,
@@ -3124,7 +3095,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		channelSvc,
 		nil,
 		nil,
-		nil, // userPlatformQuotaRepo
+		nil,
 	)
 
 	cache := &concurrencyCacheMock{
@@ -3367,9 +3338,6 @@ data: {"type":"response.failed","error":{"message":"This content was flagged"}}
 		require.False(t, reported)
 	})
 
-	// H-2: cyber_policy 命中且响应已写出时，即便 err 前缀不在白名单（非流式 400 cyber
-	// 返回 "openai cyber_policy:"、透传账号返回 "upstream error:"），也须判定已透传，避免
-	// ensureForwardErrorResponse 在已写出的完整响应尾部追加 SSE 污染响应体。
 	t.Run("cyber policy hit after write is already communicated", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -3381,7 +3349,6 @@ data: {"type":"response.failed","error":{"message":"This content was flagged"}}
 		require.True(t, openAIForwardErrorAlreadyCommunicated(c, before, errors.New("openai cyber_policy: blocked")))
 	})
 
-	// Size 守卫优先于 cyber 短路：cyber 命中但未写出任何响应时仍需补写错误。
 	t.Run("cyber policy without write still needs fallback", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -3392,8 +3359,6 @@ data: {"type":"response.failed","error":{"message":"This content was flagged"}}
 	})
 }
 
-// The loader simulates window usage reaching its limit while a connection is
-// waiting for its first account or between completed WebSocket turns.
 type simpleModeWSRateLimitRepo struct {
 	service.APIKeyRepository
 	reads    atomic.Int64

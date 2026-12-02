@@ -30,7 +30,10 @@ func (r openAIImagesSizeRoutingAccountRepo) ListModelAvailabilityCandidates(_ co
 	return out, nil
 }
 
-func newOpenAIImagesSizeRoutingTestHandler(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
+func newOpenAIImagesSizeRoutingTestHandler(t *testing.T, groupID int64, accounts []service.Account, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
+	for i := range accounts {
+		accounts[i].GroupIDs = []int64{groupID}
+	}
 	t.Helper()
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	gatewayService := service.NewOpenAIGatewayService(
@@ -89,7 +92,7 @@ func newOpenAIImagesSizeRoutingAccount(id int64, tiers ...any) service.Account {
 func TestOpenAIGatewayHandlerImages_SizeTierMissingFromGroupReturns400(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &openAIImagesFailoverHTTPUpstream{}
-	handler := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{
+	handler := newOpenAIImagesSizeRoutingTestHandler(t, 3140, []service.Account{
 		newOpenAIImagesSizeRoutingAccount(1, "1K", "2K"),
 	}, upstream)
 
@@ -106,7 +109,7 @@ func TestOpenAIGatewayHandlerImages_SizeTierMissingFromGroupReturns400(t *testin
 func TestOpenAIGatewayHandlerImages_SizeTierRoutesToAllowedAccounts(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &openAIImagesFailoverHTTPUpstream{}
-	handler := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{
+	handler := newOpenAIImagesSizeRoutingTestHandler(t, 3141, []service.Account{
 		newOpenAIImagesSizeRoutingAccount(1, "1K", "2K"),
 		newOpenAIImagesSizeRoutingAccount(2, "4K"),
 		newOpenAIImagesSizeRoutingAccount(3, "4K"),
@@ -138,7 +141,7 @@ func serveOpenAIResponsesSizeRoutingRequest(handler *OpenAIGatewayHandler, group
 func TestOpenAIGatewayHandlerResponses_ImageToolSizeTierMissingFromGroupReturns400(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &openAIImagesFailoverHTTPUpstream{}
-	handler := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{
+	handler := newOpenAIImagesSizeRoutingTestHandler(t, 3142, []service.Account{
 		newOpenAIImagesSizeRoutingAccount(1, "1K", "2K"),
 	}, upstream)
 
@@ -153,7 +156,7 @@ func TestOpenAIGatewayHandlerResponses_ImageToolSizeTierMissingFromGroupReturns4
 func TestOpenAIGatewayHandlerResponses_TextRequestIgnoresImageSizeTiers(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &openAIImagesFailoverHTTPUpstream{}
-	handler := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{
+	handler := newOpenAIImagesSizeRoutingTestHandler(t, 3143, []service.Account{
 		newOpenAIImagesSizeRoutingAccount(1, "4K"),
 	}, upstream)
 

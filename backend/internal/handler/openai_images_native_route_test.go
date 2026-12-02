@@ -25,8 +25,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Run the real Images handler, scheduler, parser and forwarding service over
-// HTTP with fixture authentication, an account repository and a local upstream.
 type nativeImageRouteUpstream struct {
 	service.HTTPUpstream
 	target *url.URL
@@ -80,7 +78,9 @@ func newNativeImageRoute(t *testing.T, delay time.Duration, status int) (*httpte
 	require.NoError(t, err)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.ImageNonstreamKeepaliveInterval = 1
-	repo := openAIImagesFailoverAccountRepo{accounts: []service.Account{{ID: 1, Name: "fixture", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "fixture-key", "base_url": "https://fixture.example/v1"}}}}
+	repo := openAIImagesFailoverAccountRepo{accounts: []service.Account{{
+		GroupIDs: []int64{1},
+		ID:       1, Name: "fixture", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "fixture-key", "base_url": "https://fixture.example/v1"}}}}
 	transport := &nativeImageRouteUpstream{target: target, client: upstream.Client()}
 	deferred := service.NewDeferredService(repo, nil, time.Minute)
 	gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, nil, transport, deferred, nil, nil, nil, nil, nil, nil, nil)
@@ -165,9 +165,6 @@ func TestNativeImagesRoutesDelayedResponse(t *testing.T) {
 	}
 }
 
-// This is a real HTTP proxy header deadline. Native clients intentionally get
-// no heartbeat: a deadline below image latency fails, while a sufficiently long
-// deadline is covered above. Ordinary clients retain their heartbeat behavior.
 func TestNativeImagesRoutesProxyTimeout(t *testing.T) {
 	for _, path := range []string{"/v1/images/generations", "/v1/images/edits"} {
 		for _, native := range []bool{true, false} {
