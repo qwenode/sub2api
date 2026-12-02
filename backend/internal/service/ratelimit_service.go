@@ -1151,6 +1151,7 @@ func (s *RateLimitService) handleCustomErrorCode(ctx context.Context, account *A
 }
 
 func (s *RateLimitService) handle429(ctx context.Context, account *Account, headers http.Header, responseBody []byte) {
+	persistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
 	if IsOpenAICodexCreditsAccount(account) {
 		s.persistOpenAICodexSnapshot(ctx, account, headers)
 		if disposition, _ := resolveOpenAICredits429Decision(account, headers, responseBody); disposition == openAIOAuth429CreditsShortCooldown {
@@ -1198,7 +1199,6 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	}
 
 	if account.Platform == PlatformOpenAI {
-		persistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
 		if !IsOpenAICodexCreditsAccount(account) {
 			s.persistOpenAICodexSnapshot(ctx, account, headers)
 		}

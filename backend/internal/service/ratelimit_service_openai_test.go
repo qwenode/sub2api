@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -228,22 +229,28 @@ func TestHandle429_OpenAIPersistsCodexSnapshotImmediately(t *testing.T) {
 }
 
 func TestHandle429_OpenAISyncsObservedPlanType(t *testing.T) {
-	repo := &openAI429SnapshotRepo{}
-	svc := NewRateLimitService(repo, nil, nil, nil, nil)
-	account := &Account{
-		ID:          124,
-		Platform:    PlatformOpenAI,
-		Type:        AccountTypeOAuth,
-		Credentials: map[string]any{"plan_type": "plus"},
+	for _, state := range []string{"unknown", "available", "unavailable"} {
+		t.Run(state, func(t *testing.T) {
+			repo := &openAI429SnapshotRepo{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			account := &Account{
+				ID:          124,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Credentials: map[string]any{"plan_type": "plus"},
+			}
+			if state != "unknown" {
+				account.Extra = map[string]any{openaiQuotaCreditsKey: newOpenAICreditsSnapshot(
+					&OpenAICredits{HasCredits: state == "available"}, time.Now().Unix(), 0)}
+			}
+			body := []byte(fmt.Sprintf(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":%d}}`, time.Now().Add(24*time.Hour).Unix()))
+			svc.handle429(context.Background(), account, http.Header{}, body)
+			require.Equal(t, []int64{account.ID}, repo.bulkUpdatedIDs)
+			require.Equal(t, "free", repo.bulkUpdatedPayload.Credentials["plan_type"])
+			require.Equal(t, "free", account.Credentials["plan_type"])
+			require.Equal(t, account.ID, repo.rateLimitedID)
+		})
 	}
-	body := []byte(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":1777283883}}`)
-
-	svc.handle429(context.Background(), account, http.Header{}, body)
-
-	require.Equal(t, []int64{account.ID}, repo.bulkUpdatedIDs)
-	require.Equal(t, "free", repo.bulkUpdatedPayload.Credentials["plan_type"])
-	require.Equal(t, "free", account.Credentials["plan_type"])
-	require.Equal(t, account.ID, repo.rateLimitedID)
 }
 
 // TestHandle429_SkipsSparkShadow 外审第8轮 P1:spark 影子的限流状态只由 QueryUsage(/wham/usage

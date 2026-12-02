@@ -1554,6 +1554,7 @@ func TestOpenAIGatewayService_OpenAIPassthrough_RetryableStatusesTriggerFailover
 		switch accountType {
 		case AccountTypeOAuth:
 			account.Credentials = map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"}
+			account.Extra[openaiQuotaCreditsKey] = newOpenAICreditsSnapshot(&OpenAICredits{HasCredits: false}, time.Now().Unix(), 0)
 		case AccountTypeAPIKey:
 			account.Credentials = map[string]any{"api_key": "sk-test"}
 		}
