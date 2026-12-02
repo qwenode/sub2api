@@ -97,8 +97,14 @@ type openAIQuotaResetEnvelope struct {
 }
 
 type openAIQuotaRefreshEnvelope struct {
-	Code int                        `json:"code"`
-	Data openAIQuotaRefreshResponse `json:"data"`
+	Code int `json:"code"`
+	Data struct {
+		FetchedAt             int64                                `json:"fetched_at"`
+		RateLimitResetCredits *service.OpenAIRateLimitResetCredits `json:"rate_limit_reset_credits"`
+		Credits               *service.OpenAICredits               `json:"credits"`
+		CachePersisted        bool                                 `json:"cache_persisted"`
+		CreditsCachePersisted bool                                 `json:"credits_cache_persisted"`
+	} `json:"data"`
 }
 
 func performOpenAIQuotaResetRequest(t *testing.T, handler *OpenAIOAuthHandler) (int, openAIQuotaResetEnvelope) {
@@ -439,7 +445,10 @@ func TestOpenAIRefreshQuota_CreditsPersistIndependently(t *testing.T) {
 			require.Equal(t, http.StatusOK, status)
 			require.Equal(t, tc.resetErr == nil, envelope.Data.CachePersisted)
 			require.Equal(t, tc.creditsErr == nil, envelope.Data.CreditsCachePersisted)
-			require.Equal(t, quota.queryResult.Credits, envelope.Data.Credits)
+			require.NotNil(t, envelope.Data.Credits)
+			require.Equal(t, quota.queryResult.Credits.HasCredits, envelope.Data.Credits.HasCredits)
+			require.Equal(t, quota.queryResult.Credits.Unlimited, envelope.Data.Credits.Unlimited)
+			require.Equal(t, quota.queryResult.Credits.Balance, envelope.Data.Credits.Balance)
 			require.Equal(t, quota.queryResult, quota.cachedCreditsUsage)
 			require.Equal(t, 1, quota.creditsCacheCalls)
 			require.Zero(t, quota.resetCalls)

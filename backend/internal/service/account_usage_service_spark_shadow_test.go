@@ -18,7 +18,12 @@ import (
 type sparkShadowUsageTestRepo struct {
 	AccountRepository
 	accounts      map[int64]*Account
-	updateExtraCh chan map[string]any
+	updateExtraCh chan sparkShadowExtraWrite
+}
+
+type sparkShadowExtraWrite struct {
+	accountID int64
+	updates   map[string]any
 }
 
 func (r *sparkShadowUsageTestRepo) GetByID(_ context.Context, id int64) (*Account, error) {
@@ -28,13 +33,13 @@ func (r *sparkShadowUsageTestRepo) GetByID(_ context.Context, id int64) (*Accoun
 	return nil, fmt.Errorf("account %d not found", id)
 }
 
-func (r *sparkShadowUsageTestRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
+func (r *sparkShadowUsageTestRepo) UpdateExtra(_ context.Context, accountID int64, updates map[string]any) error {
 	if r.updateExtraCh != nil {
 		copied := make(map[string]any, len(updates))
 		for k, v := range updates {
 			copied[k] = v
 		}
-		r.updateExtraCh <- copied
+		r.updateExtraCh <- sparkShadowExtraWrite{accountID: accountID, updates: copied}
 	}
 	return nil
 }
@@ -74,7 +79,7 @@ func TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows(t *test
 
 	// Repo shared by both the OpenAIQuotaService (needs shadow+parent for resolve)
 	// and the AccountUsageService (needs UpdateExtra for persist).
-	updateExtraCh := make(chan map[string]any, 1)
+	updateExtraCh := make(chan sparkShadowExtraWrite, 2)
 	repo := &sparkShadowUsageTestRepo{
 		accounts:      map[int64]*Account{200: shadow, 100: parent},
 		updateExtraCh: updateExtraCh,
@@ -131,15 +136,23 @@ func TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows(t *test
 		"QueryUsage must use parent's chatgpt-account-id for spark shadow accounts")
 
 	// Assertion A-2: shadow Extra was persisted with codex_5h_used_percent.
-	select {
-	case updates := <-updateExtraCh:
-		require.Contains(t, updates, "codex_5h_used_percent",
-			"persisted extra must contain codex_5h_used_percent")
-		require.InDelta(t, 42.5, updates["codex_5h_used_percent"], 0.01,
-			"codex_5h_used_percent must match the upstream value")
-	case <-time.After(2 * time.Second):
-		t.Fatal("UpdateExtra was not called within timeout — spark shadow persist did not happen")
+	persisted := make(map[string]any)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for range 2 {
+		select {
+		case write := <-updateExtraCh:
+			require.Equal(t, shadow.ID, write.accountID)
+			for key, value := range write.updates {
+				persisted[key] = value
+			}
+		case <-deadline.C:
+			t.Fatal("credits and Spark window snapshots were not both persisted")
+		}
 	}
+	require.Contains(t, persisted, openaiQuotaCreditsKey)
+	require.InDelta(t, 42.5, persisted["codex_5h_used_percent"], 0.01)
+	require.InDelta(t, 10.0, persisted["codex_7d_used_percent"], 0.01)
 
 	// Assertion B (P1-b regression guard): returned UsageInfo must have
 	// non-nil windows. This FAILS if the code only writes Extra without
@@ -185,7 +198,7 @@ func TestGetOpenAIUsage_SparkShadow_FailedOrEmptyQueryDoesNotRefreshSnapshot(t *
 			}
 			repo := &sparkShadowUsageTestRepo{
 				accounts:      map[int64]*Account{100: parent, 200: shadow},
-				updateExtraCh: make(chan map[string]any, 1),
+				updateExtraCh: make(chan sparkShadowExtraWrite, 2),
 			}
 			tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(parent): "fake-access-token"}}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -208,10 +221,18 @@ func TestGetOpenAIUsage_SparkShadow_FailedOrEmptyQueryDoesNotRefreshSnapshot(t *
 			require.NotNil(t, usage.SevenDay)
 			require.Equal(t, 100.0, usage.SevenDay.Utilization)
 			require.Equal(t, observedAt.Format(time.RFC3339), shadow.Extra["codex_usage_updated_at"])
-			select {
-			case <-repo.updateExtraCh:
-				t.Fatal("failed or empty queries must not persist a fresh snapshot")
-			case <-time.After(100 * time.Millisecond):
+			deadline := time.NewTimer(100 * time.Millisecond)
+			defer deadline.Stop()
+			for {
+				select {
+				case write := <-repo.updateExtraCh:
+					require.Equal(t, shadow.ID, write.accountID)
+					require.Equal(t, http.StatusOK, tc.status)
+					require.Len(t, write.updates, 1)
+					require.Contains(t, write.updates, openaiQuotaCreditsKey)
+				case <-deadline.C:
+					return
+				}
 			}
 		})
 	}

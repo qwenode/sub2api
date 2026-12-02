@@ -234,7 +234,7 @@ func TestScopedAdminOpenAIUsageRefreshNeverGeneratesModelRequests(t *testing.T) 
 				a.ParentAccountID = &parentID
 				a.QuotaDimension = QuotaDimensionSpark
 			}
-			updates := make(chan map[string]any, 1)
+			updates := make(chan sparkShadowExtraWrite, 2)
 			repo := &sparkShadowUsageTestRepo{accounts: map[int64]*Account{1: a, 2: parent}, updateExtraCh: updates}
 			var quotaCalls, nonReadCalls int
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -285,10 +285,19 @@ func TestScopedAdminOpenAIUsageRefreshNeverGeneratesModelRequests(t *testing.T) 
 			}
 			require.NotNil(t, usage.FiveHour)
 			require.Equal(t, tc.wantUsage, usage.FiveHour.Utilization)
-			select {
-			case <-updates:
-			case <-time.After(time.Second):
-				t.Fatal("展示快照未写入")
+			deadline := time.NewTimer(time.Second)
+			defer deadline.Stop()
+			for {
+				select {
+				case write := <-updates:
+					require.Equal(t, a.ID, write.accountID)
+					if value, ok := write.updates["codex_5h_used_percent"]; ok {
+						require.Equal(t, tc.wantUsage, value)
+						return
+					}
+				case <-deadline.C:
+					t.Fatal("展示快照未写入")
+				}
 			}
 		})
 	}
