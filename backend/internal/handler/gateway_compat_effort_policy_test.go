@@ -34,7 +34,8 @@ func TestOpenAIResponsesUsageReportsConfigurationUpdateEffort(t *testing.T) {
 	})
 	account := service.Account{
 		ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
-		Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "test-key"},
+		GroupIDs: []int64{3132},
+		Status:   service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "test-key"},
 	}
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
@@ -179,7 +180,6 @@ func TestGatewayCompatibilityHandlersReasoningEffortPolicy(t *testing.T) {
 							require.Empty(t, billingRepo.commands)
 							return
 						}
-						// Check the final Anthropic request, beyond handler parsing and both protocol conversions.
 						require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 						require.Len(t, upstream.bodies, 1)
 						require.Equal(t, tc.want, gjson.GetBytes(upstream.bodies[0], "output_config.effort").String())

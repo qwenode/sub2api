@@ -37,12 +37,10 @@ type stickyWritebackCall struct {
 type stickyWritebackCache struct {
 	service.GatewayCache
 	accountID int64
-	// readErr is returned by the first lookup only, then cleared: the binding
-	// lookup at request start fails while later reads see the key again.
-	readErr  error
-	finished bool
-	calls    []stickyWritebackCall
-	lookups  []int64
+	readErr   error
+	finished  bool
+	calls     []stickyWritebackCall
+	lookups   []int64
 }
 
 func (s *stickyWritebackCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
@@ -75,10 +73,6 @@ func (s *stickyWritebackCache) SetSessionAccountID(ctx context.Context, groupID 
 	return nil
 }
 
-// CompareAndBindSessionAccountID mirrors the Redis compare-and-bind script: a
-// key already holding the account only gets its TTL refreshed, a missing key or
-// one holding an account this request failed over from is overwritten, anything
-// else was rebound by another request and is left alone.
 func (s *stickyWritebackCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, session string, account int64, replaceable []int64, ttl time.Duration) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -118,8 +112,6 @@ func (b *stickyWritebackBody) Close() error {
 	return nil
 }
 
-// stickyWritebackUpstream answers per account with a freshly built response, so
-// a failover row can fail on the first account and serve on the second.
 type stickyWritebackUpstream struct {
 	service.HTTPUpstream
 	responses map[int64]func() *http.Response
@@ -143,25 +135,16 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 			name = "streaming"
 		}
 		for _, tt := range []struct {
-			name   string
-			bound  int64
-			cancel bool
-			fail   bool
-			// failover makes account 9401 fail with a 500 and account 9499 serve,
-			// mirroring a request that switches accounts mid-flight.
-			failover bool
-			// profitGate installs the group profit gate, which makes the request
-			// write the admitted account eagerly and skip a different binding.
-			profitGate bool
-			// readErr fails the binding lookup at request start.
-			readErr bool
-			during  func(*stickyWritebackCache)
-			// rebindOnServe runs during on the serving forward instead of the
-			// failing one.
-			rebindOnServe bool
-			wantSeen      []int64
-			// wantWrites counts the terminal writes; reads and admission-time
-			// writes made before the forward are not counted.
+			name             string
+			bound            int64
+			cancel           bool
+			fail             bool
+			failover         bool
+			profitGate       bool
+			readErr          bool
+			during           func(*stickyWritebackCache)
+			rebindOnServe    bool
+			wantSeen         []int64
 			wantWrites       int
 			wantFinal        int64
 			checkFinal       bool
@@ -190,9 +173,6 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				during: func(c *stickyWritebackCache) { c.accountID = 9499; c.accountID = 9401 },
 			},
 			{
-				// K1: the key starts missing, the request writes the admitted
-				// account A, A fails over to B. The key must end on B instead of
-				// keeping the account that just failed.
 				name: "profit gate missing binding failover", failover: true, profitGate: true,
 				wantSeen: []int64{9401, 9499}, wantWrites: 1, checkFinal: true, wantFinal: 9499, wantSecondLookup: 9499,
 			},
@@ -205,17 +185,11 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				wantSeen: []int64{9401, 9499}, wantWrites: 0, checkFinal: true, wantFinal: 9401, wantSecondLookup: 9401,
 			},
 			{
-				// Another request rebinds to a third account while the failover
-				// already serves B: the third account was never tried here, so the
-				// terminal write leaves it alone and writes nothing.
 				name: "profit gate rebound by another request during failover", failover: true, profitGate: true, rebindOnServe: true,
 				wantSeen: []int64{9401, 9499}, checkFinal: true, wantFinal: 9455,
 				during: func(c *stickyWritebackCache) { c.accountID = 9455 },
 			},
 			{
-				// Without a profit gate the scheduler binds before every forward,
-				// so a failed account found in the key was bound by another request
-				// and is kept.
 				name: "rebound to the failed account during failover", failover: true, rebindOnServe: true,
 				wantSeen: []int64{9401, 9499}, checkFinal: true, wantFinal: 9401,
 				during: func(c *stickyWritebackCache) { c.accountID = 9401 },
@@ -241,8 +215,6 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				}
 				account := newAccount(9401, 0, true)
 				other := newAccount(9499, 1, tt.failover)
-				// third is only bound by the other request; it only has to resolve
-				// as a known account.
 				third := newAccount(9455, 2, true)
 				servedID := account.ID
 				if tt.failover {
@@ -279,9 +251,6 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 					tt.during(cache)
 				}
 				finish := func() {
-					// Forward closes its upstream body on return. Bound the concurrent
-					// rebind and cancel precisely after that work, before the handler's
-					// terminal sticky write.
 					cache.finished = true
 					runDuring()
 					if tt.cancel {
@@ -299,9 +268,6 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				}
 				responses := map[int64]func() *http.Response{}
 				if tt.failover {
-					// By default the failing attempt's body closes before the next
-					// account is selected, so a rebind there sits inside the
-					// failover; rebindOnServe moves it into the serving forward.
 					failingFinish := runDuring
 					if tt.rebindOnServe {
 						failingFinish = func() {}
@@ -315,7 +281,7 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				cfg := &config.Config{RunMode: config.RunModeSimple}
 				snapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: []*service.Account{account, other, third}}, nil, nil, nil, nil)
 				gw := service.NewGatewayService(
-					nil, &fakeGroupRepo{group: group}, nil, nil, nil, nil, nil, cache, cfg,
+					&cachedBillingAccountRepo{accounts: map[int64]*service.Account{account.ID: account, other.ID: other, third.ID: third}}, &fakeGroupRepo{group: group}, nil, nil, nil, nil, nil, cache, cfg,
 					snapshot, nil, service.NewBillingService(cfg, nil), nil, nil, nil, upstream,
 					&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 				)

@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 通配条目在 /v1/models 中展开为候选来源中所有匹配项，保持来源顺序。
 func TestGatewayModels_ModelAllowlistWildcardExpandsAgainstSource(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -63,8 +62,6 @@ func TestGatewayModels_ModelAllowlistWildcardExpandsAgainstSource(t *testing.T) 
 	require.Equal(t, []string{"gpt-5.5-codex", "gpt-5.5-mini", "gpt-5.4"}, modelIDsForTest(got.Data))
 }
 
-// geminiAllowlistAccountRepoStub 在 gatewayModelsAccountRepoStub 之上补充
-// Gemini 兼容层用到的按平台过滤查询（分组内无任何账号，触发 fallback 列表）。
 type geminiAllowlistAccountRepoStub struct {
 	gatewayModelsAccountRepoStub
 }
@@ -84,18 +81,16 @@ func (s *geminiAllowlistAccountRepoStub) ListSchedulableByGroupIDAndPlatforms(ct
 	return filtered, nil
 }
 
-// Gemini 原生 /v1beta/models：白名单开启时过滤 fallback 列表的 models[].name。
 func TestGeminiV1BetaListModels_FiltersFallbackByAllowlist(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	repo := &geminiAllowlistAccountRepoStub{gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{
 		byGroup: map[int64][]service.Account{
-			// 只有 antigravity 账号：Gemini 选号失败后回落静态模型列表。
 			41: {{ID: 2, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Status: service.StatusActive, Schedulable: true}},
 		},
 	}}
 	h := &GatewayHandler{
-		geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil),
+		geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil),
 	}
 
 	rec := httptest.NewRecorder()
@@ -128,14 +123,12 @@ func TestGeminiV1BetaListModels_FiltersFallbackByAllowlist(t *testing.T) {
 	for _, model := range got.Models {
 		names = append(names, model.Name)
 	}
-	// models/ 前缀的候选形式也应命中条目。
 	require.Contains(t, names, "models/gemini-3.8-flash-high")
 	require.Contains(t, names, "models/gemini-3-flash")
 	require.NotContains(t, names, "models/gemini-2.5-flash")
 	require.NotContains(t, names, "models/gemini-2.0-flash")
 }
 
-// Antigravity /antigravity/models：白名单开启时按条目过滤静态列表。
 func TestAntigravityModels_FiltersByAllowlist(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -167,7 +160,6 @@ func TestAntigravityModels_FiltersByAllowlist(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	require.Equal(t, "list", got.Object)
-	// -thinking 后缀的宽容规则：gemini-2.5-flash-thinking 也命中 gemini-2.5-flash 条目。
 	require.Len(t, got.Data, 2)
 	require.Equal(t, "gemini-2.5-flash", got.Data[0].ID)
 	require.Equal(t, "gemini-2.5-flash-thinking", got.Data[1].ID)
