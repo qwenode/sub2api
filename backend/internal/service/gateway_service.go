@@ -34,19 +34,11 @@ import (
 )
 
 const (
-	claudeAPIURL            = "https://api.anthropic.com/v1/messages?beta=true"
-	claudeAPICountTokensURL = "https://api.anthropic.com/v1/messages/count_tokens?beta=true"
-	stickySessionTTL        = time.Hour // 粘性会话TTL
-	defaultMaxLineSize      = 500 * 1024 * 1024
-	// Canonical Claude Code banner. Keep it EXACT (no trailing whitespace/newlines)
-	// to match real Claude CLI traffic as closely as possible. When we need a visual
-	// separator between system blocks, we add "\n\n" at concatenation time.
-	claudeCodeSystemPrompt = "You are Claude Code, Anthropic's official CLI for Claude."
-	// claudeCodeSystemPromptExpansion 是真实 Claude Code 主系统提示词中"与具体工具无关"
-	// 的通用段落（身份/用途总述 + 安全声明 + URL 告警 + Tone and style），逐字取自真实
-	// CLI（2.1.x 一致）。伪装路径用它把 system 块数从 2 提升到 3、体量贴近真实 CC，同时
-	// 刻意排除 # Doing tasks / # Using your tools / # Executing actions 等会污染被代理
-	// 用户行为的工具专属指令。
+	claudeAPIURL                    = "https://api.anthropic.com/v1/messages?beta=true"
+	claudeAPICountTokensURL         = "https://api.anthropic.com/v1/messages/count_tokens?beta=true"
+	stickySessionTTL                = time.Hour
+	defaultMaxLineSize              = 500 * 1024 * 1024
+	claudeCodeSystemPrompt          = "You are Claude Code, Anthropic's official CLI for Claude."
 	claudeCodeSystemPromptExpansion = `You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
 
 IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.
@@ -58,15 +50,14 @@ IMPORTANT: You must NEVER generate or guess URLs for the user unless you are con
  - When referencing specific functions or pieces of code include the pattern file_path:line_number to allow the user to easily navigate to the source code location.
  - When referencing GitHub issues or pull requests, use the owner/repo#123 format (e.g. anthropics/claude-code#100) so they render as clickable links.
  - Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.`
-	maxCacheControlBlocks = 4 // Anthropic API 允许的最大 cache_control 块数量
+	maxCacheControlBlocks = 4
 
-	defaultUserGroupRateCacheTTL           = 30 * time.Second
-	defaultModelsListCacheTTL              = 15 * time.Second
-	postUsageBillingTimeout                = 15 * time.Second
-	claudeCodeNoopDeltaKeepaliveMinVersion = "2.1.193"
-	debugGatewayBodyEnv                    = "SUB2API_DEBUG_GATEWAY_BODY"
-	// 上游错误体只需要提取错误 JSON/日志摘要，默认 512KiB 避免错误风暴叠加大请求体。
-	gatewayUpstreamErrorBodyReadLimit int64 = 512 << 10
+	defaultUserGroupRateCacheTTL                 = 30 * time.Second
+	defaultModelsListCacheTTL                    = 15 * time.Second
+	postUsageBillingTimeout                      = 15 * time.Second
+	claudeCodeNoopDeltaKeepaliveMinVersion       = "2.1.193"
+	debugGatewayBodyEnv                          = "SUB2API_DEBUG_GATEWAY_BODY"
+	gatewayUpstreamErrorBodyReadLimit      int64 = 512 << 10
 )
 
 const (
@@ -79,11 +70,8 @@ const (
 	compositeModelOwnershipCachePrefix = "composite-owner|"
 )
 
-// ForceCacheBillingContextKey 强制缓存计费上下文键
-// 用于粘性会话切换时，将 input_tokens 转为 cache_read_input_tokens 计费
 type forceCacheBillingKeyType struct{}
 
-// accountWithLoad 账号与负载信息的组合，用于负载感知调度
 type accountWithLoad struct {
 	account  *Account
 	loadInfo *AccountLoadInfo
@@ -108,19 +96,8 @@ var (
 	modelsListCacheMissTotal  atomic.Int64
 	modelsListCacheStoreTotal atomic.Int64
 
-	// Deprecated: flusher_enabled=true 后不再增长(仅 flag=false 降级直写路径使用);新主路径见 FlusherMetrics。remove after 2026-09。
-	// userPlatformQuotaDBIncrErrorTotal 统计 finalizePostUsageBilling 异步 goroutine
-	// 中 IncrementUsageWithReset 失败次数。Redis 已成功累加 + DB 写失败意味着
-	// Redis cache TTL 过期或被清后该笔 cost 会丢失（与实际消费偏差）。
-	// oncall 通过 GatewayUserPlatformQuotaIncrStats() 暴露给 ops 面板做阈值告警。
-	userPlatformQuotaDBIncrErrorTotal atomic.Int64
-	// Deprecated: flusher_enabled=true 后不再增长(仅 flag=false 降级直写路径使用);新主路径见 FlusherMetrics。remove after 2026-09。
-	// userPlatformQuotaDBIncrLegacyErrorTotal 统计 legacy postUsageBilling
-	// （applyUsageBilling 在 repo==nil 时 fallback）路径下的失败次数；
-	// 与 DB Incr 失败分开计数，便于区分"主路径暂时故障"vs"基础设施长期未配齐"。
-	userPlatformQuotaDBIncrLegacyErrorTotal atomic.Int64
-	// userPlatformQuotaSentinelSetCacheErrorTotal 统计 checkUserPlatformQuotaEligibility
-	// 在 DB 无行时回填 sentinel cache entry 写 Redis 失败的次数（phase A）。
+	userPlatformQuotaDBIncrErrorTotal           atomic.Int64
+	userPlatformQuotaDBIncrLegacyErrorTotal     atomic.Int64
 	userPlatformQuotaSentinelSetCacheErrorTotal atomic.Int64
 )
 
@@ -144,18 +121,12 @@ func GatewayModelsListCacheStats() (cacheHit, cacheMiss, store int64) {
 	return modelsListCacheHitTotal.Load(), modelsListCacheMissTotal.Load(), modelsListCacheStoreTotal.Load()
 }
 
-// GatewayUserPlatformQuotaIncrStats 返回 (mainPathErr, legacyPathErr, sentinelSetErr)。
-// mainPathErr：finalizePostUsageBilling 异步 goroutine 写 DB 失败累计次数；
-// legacyPathErr：postUsageBilling fallback 路径写 DB 失败累计次数；
-// sentinelSetErr：DB 无行时回填 sentinel cache entry 写 Redis 失败累计次数。
-// ops 监控面板可以按"持续上升斜率"做告警阈值。
 func GatewayUserPlatformQuotaIncrStats() (mainPathErr, legacyPathErr, sentinelSetErr int64) {
 	return userPlatformQuotaDBIncrErrorTotal.Load(),
 		userPlatformQuotaDBIncrLegacyErrorTotal.Load(),
 		userPlatformQuotaSentinelSetCacheErrorTotal.Load()
 }
 
-// GatewayUserPlatformQuotaFlusherStats 暴露 flusher 运行指标供 ops/health 面板查询。
 func GatewayUserPlatformQuotaFlusherStats(f *UserPlatformQuotaUsageFlusher) map[string]int64 {
 	if f == nil || f.metrics == nil {
 		return nil
@@ -183,7 +154,6 @@ func openAIStreamEventIsTerminal(data string) bool {
 	return openAIStreamEventTypeIsTerminal(gjson.Get(trimmed, "type").String())
 }
 
-// openAIStreamEventIsTerminalWithType 复用已提取的 type，避免 SSE 热路径重复扫描 JSON。
 func openAIStreamEventIsTerminalWithType(data, eventType string) bool {
 	trimmed := strings.TrimSpace(data)
 	if trimmed == "" {
@@ -227,13 +197,11 @@ func cloneStringSlice(src []string) []string {
 	return dst
 }
 
-// IsForceCacheBilling 检查是否启用强制缓存计费
 func IsForceCacheBilling(ctx context.Context) bool {
 	v, _ := ctx.Value(ForceCacheBillingContextKey).(bool)
 	return v
 }
 
-// WithForceCacheBilling 返回带有强制缓存计费标记的上下文
 func WithForceCacheBilling(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ForceCacheBillingContextKey, true)
 }
@@ -276,7 +244,6 @@ func redactAuthHeaderValue(v string) string {
 	if v == "" {
 		return ""
 	}
-	// Keep scheme for debugging, redact secret.
 	if strings.HasPrefix(strings.ToLower(v), "bearer ") {
 		return "Bearer [redacted]"
 	}
@@ -330,7 +297,6 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 		return ""
 	}
 
-	// Only log a minimal fingerprint to avoid leaking user content.
 	interesting := []string{
 		"user-agent",
 		"x-app",
@@ -362,7 +328,6 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 	metaUserID := strings.TrimSpace(gjson.GetBytes(body, "metadata.user_id").String())
 	sysPreview := strings.TrimSpace(extractSystemPreviewFromBody(body))
 
-	// Truncate preview to keep logs sane.
 	if len(sysPreview) > 300 {
 		sysPreview = sysPreview[:300] + "..."
 	}
@@ -389,10 +354,6 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 	)
 }
 
-// claudeMimicDebugLine defers building the diagnostics line until an error
-// path actually needs it. The line is read only on Claude Code credential-scope
-// errors, so building it eagerly cost every OAuth request a header walk, a
-// system-prompt scan and several fmt.Sprintf calls for nothing.
 type claudeMimicDebugLine struct {
 	once            sync.Once
 	req             *http.Request
@@ -419,14 +380,11 @@ func (l *claudeMimicDebugLine) String() string {
 	}
 	l.once.Do(func() {
 		l.line = buildClaudeMimicDebugLine(l.req, l.body, l.account, l.tokenType, l.mimicClaudeCode)
-		// Drop references so the request/body are not retained after use.
 		l.req, l.body, l.account = nil, nil, nil
 	})
 	return l.line
 }
 
-// claudeMimicDebugLineFromContext returns the stored diagnostics line, building
-// it on first use. It also accepts a plain string for compatibility.
 func claudeMimicDebugLineFromContext(c interface {
 	Get(string) (any, bool)
 }) string {
@@ -467,24 +425,18 @@ func isClaudeCodeCredentialScopeError(msg string) bool {
 var (
 	claudeCliUserAgentRe = regexp.MustCompile(`(?i)^claude-cli/\d+\.\d+\.\d+`)
 
-	// claudeCodePromptPrefixes 用于检测 Claude Code 系统提示词的前缀列表
-	// 支持多种变体：标准版、Agent SDK 版、Explore Agent 版、Compact 版等
-	// 注意：前缀之间不应存在包含关系，否则会导致冗余匹配
 	claudeCodePromptPrefixes = []string{
-		"You are Claude Code, Anthropic's official CLI for Claude",             // 标准版 & Agent SDK 版（含 running within...）
-		"You are a Claude agent, built on Anthropic's Claude Agent SDK",        // Agent SDK 变体
-		"You are a file search specialist for Claude Code",                     // Explore Agent 版
-		"You are a helpful AI assistant tasked with summarizing conversations", // Compact 版
+		"You are Claude Code, Anthropic's official CLI for Claude",
+		"You are a Claude agent, built on Anthropic's Claude Agent SDK",
+		"You are a file search specialist for Claude Code",
+		"You are a helpful AI assistant tasked with summarizing conversations",
 	}
 )
 
-// ErrNoAvailableAccounts 表示没有可用的账号
 var ErrNoAvailableAccounts = errors.New("no available accounts")
 
-// ErrClaudeCodeOnly 表示分组仅允许 Claude Code 客户端访问
 var ErrClaudeCodeOnly = errors.New("this group only allows Claude Code clients")
 
-// allowedHeaders 白名单headers（参考CRS项目）
 var allowedHeaders = map[string]bool{
 	"accept":                                    true,
 	"x-stainless-retry-count":                   true,
@@ -509,74 +461,29 @@ var allowedHeaders = map[string]bool{
 	"x-client-request-id":                       true,
 }
 
-// ErrStickySessionNotFound is returned by GatewayCache.GetSessionAccountID
-// when no binding exists for the session. It abstracts away the underlying
-// cache implementation (e.g. redis.Nil), mirroring ErrRefreshTokenNotFound.
 var ErrStickySessionNotFound = errors.New("sticky session not found")
 
-// ErrReasoningContentNotFound is returned by GatewayCache.GetReasoningContent
-// when no cached reasoning content exists for the reasoning item ID.
 var ErrReasoningContentNotFound = errors.New("reasoning content not found")
 
-// GatewayCache 定义网关服务的缓存操作接口。
-// 提供粘性会话（Sticky Session）的存储、查询、刷新和删除功能。
-//
-// GatewayCache defines cache operations for gateway service.
-// Provides sticky session storage, retrieval, refresh and deletion capabilities.
 type GatewayCache interface {
-	// GetSessionAccountID 获取粘性会话绑定的账号 ID；无绑定时返回
-	// ErrStickySessionNotFound，使 service 层无需依赖具体缓存实现即可
-	// 区分"未绑定"与真实读取失败。
-	// Get the account ID bound to a sticky session. Returns
-	// ErrStickySessionNotFound when no binding exists so service code can
-	// distinguish a miss from a real read failure without importing the
-	// cache driver.
 	GetSessionAccountID(ctx context.Context, groupID int64, sessionHash string) (int64, error)
-	// SetSessionAccountID 设置粘性会话与账号的绑定关系
-	// Set the binding between sticky session and account
 	SetSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) error
-	// RefreshSessionTTL 刷新粘性会话的过期时间
-	// Refresh the expiration time of a sticky session
 	RefreshSessionTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error
-	// DeleteSessionAccountID 删除粘性会话绑定，用于账号不可用时主动清理
-	// Delete sticky session binding, used to proactively clean up when account becomes unavailable
 	DeleteSessionAccountID(ctx context.Context, groupID int64, sessionHash string) error
 
-	// Grok async video billing snapshot (create → status success).
-	// SetGrokVideoPendingBilling stores create-time model/duration/resolution for status billing.
 	SetGrokVideoPendingBilling(ctx context.Context, key string, payload []byte, ttl time.Duration) error
-	// GetGrokVideoPendingBilling returns the create-time billing snapshot; miss → nil, nil.
 	GetGrokVideoPendingBilling(ctx context.Context, key string) ([]byte, error)
-	// ClaimGrokVideoBilled atomically marks a video request as billed (SetNX).
-	// Returns true when this caller won the claim; false when already billed or claim unavailable.
 	ClaimGrokVideoBilled(ctx context.Context, key string, ttl time.Duration) (bool, error)
-	// ReleaseGrokVideoBilled clears a claim so a failed RecordUsage can retry billing.
 	ReleaseGrokVideoBilled(ctx context.Context, key string) error
 
-	// Reasoning content cache (Responses→Chat Completions 桥接）。
-	// SetReasoningContent 按 reasoning item id 缓存 reasoning 全文，供后续请求
-	// 在客户端不回传明文 summary 时回注 reasoning_content（DeepSeek thinking
-	// mode 要求回传，否则 400）。
 	SetReasoningContent(ctx context.Context, itemID string, content string, ttl time.Duration) error
-	// GetReasoningContent 返回缓存的 reasoning 全文；未命中返回
-	// ErrReasoningContentNotFound，使 service 层无需依赖具体缓存实现即可
-	// 区分"未缓存"与真实读取失败。
 	GetReasoningContent(ctx context.Context, itemID string) (string, error)
 }
 
-// GatewayStickySessionCompareCache is an optional GatewayCache capability. The
-// production Redis cache compares and writes atomically; cache stubs do not
-// need to implement it for ordinary gateway tests.
 type GatewayStickySessionCompareCache interface {
-	// CompareAndBindSessionAccountID writes accountID and returns true when the
-	// key is missing, already holds accountID (only the TTL is refreshed) or
-	// holds one of replaceableAccountIDs, i.e. a value this request may have
-	// written itself. A key holding any other account was rebound by another
-	// request: it is left alone and false is returned.
 	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
 }
 
-// derefGroupID safely dereferences *int64 to int64, returning 0 if nil
 func derefGroupID(groupID *int64) int64 {
 	if groupID == nil {
 		return 0
@@ -621,13 +528,6 @@ func prefetchedStickyAccountIDFromContext(ctx context.Context, groupID *int64) i
 	return 0
 }
 
-// shouldClearStickySession 检查账号是否处于不可调度状态，需要清理粘性会话绑定。
-// 委托 IsSchedulable() 判断账号级可调度性（状态、配额、过载、限流等），
-// 额外检查模型级限流。
-//
-// shouldClearStickySession checks if an account is in an unschedulable state
-// and the sticky session binding should be cleared.
-// Delegates to IsSchedulable() for account-level checks, plus model-level rate limiting.
 func shouldClearStickySession(account *Account, requestedModel string) bool {
 	if account == nil {
 		return false
@@ -649,35 +549,28 @@ type AccountWaitPlan struct {
 }
 
 type AccountSelectionResult struct {
-	Account     *Account
-	Acquired    bool
-	ReleaseFunc func()
-	WaitPlan    *AccountWaitPlan // nil means no wait allowed
-	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
+	SimpleGroupPool  SimpleGroupPool
+	Account          *Account
+	Acquired         bool
+	ReleaseFunc      func()
+	WaitPlan         *AccountWaitPlan
 	stickySessionHit bool
-	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
-	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
-	// 调度栈之外做抢槽后终检与准入后粘性绑定。
-	profitGate *openAIProfitControlGate
+	profitGate       *openAIProfitControlGate
 }
 
-// ProfitGateActive 报告本次选号是否处于利润门之下。
 func (r *AccountSelectionResult) ProfitGateActive() bool {
 	return r != nil && r.profitGate != nil
 }
 
-// ClaudeUsage 表示Claude API返回的usage信息
 type ClaudeUsage struct {
 	InputTokens              int `json:"input_tokens"`
 	OutputTokens             int `json:"output_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
-	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
+	CacheCreation5mTokens    int
+	CacheCreation1hTokens    int
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
 
-	// thinkingTokens 是 usage.output_tokens_details.thinking_tokens（output_tokens 的子集，不另计费），
-	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
 	thinkingTokens        int
 	thinkingTokensPresent bool
 
@@ -687,64 +580,42 @@ type ClaudeUsage struct {
 	promptTotalPresent                  bool
 }
 
-// ForwardResult 转发结果
 type AudioUsage struct {
-	Mode            string  // realtime | tts | stt
-	DurationOrUnits float64 // minutes / million-chars / hours
+	Mode            string
+	DurationOrUnits float64
 }
 
 type ForwardResult struct {
-	RequestID string
-	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
-	UpstreamHeaders http.Header
-	Usage           ClaudeUsage
-	Model           string
-	// UpstreamModel is the actual upstream model after mapping.
-	// Prefer empty when it is identical to Model; persistence normalizes equal values away as no-op mappings.
-	UpstreamModel string
-	// UpstreamResponseModel is captured from the raw successful upstream
-	// response before any client-facing rewrite or protocol conversion.
+	RequestID                     string
+	UpstreamHeaders               http.Header
+	Usage                         ClaudeUsage
+	Model                         string
+	UpstreamModel                 string
 	UpstreamResponseModel         string
 	UpstreamResponseModelConflict bool
-	// UpstreamResponseServiceTier is the tier the upstream reports having used
-	// (Anthropic usage.speed: "fast" / "standard"); "" when not declared.
-	UpstreamResponseServiceTier string
-	Stream                      bool
-	Duration                    time.Duration
-	FirstTokenMs                *int // 首字时间（流式请求）
-	ClientDisconnect            bool // 客户端是否在流式传输过程中断开
-	ReasoningEffort             *string
-	// RequestedReasoningEffort is the client-requested effort before mapping.
-	RequestedReasoningEffort *string
-	// ServiceTier records the tier requested by the client. OpenAI uses
-	// service_tier; Anthropic speed=fast is normalized to "fast". Usage recording
-	// lowers it to UpstreamResponseServiceTier when the upstream reports a
-	// cheaper tier (see ResolveBillingServiceTier).
-	ServiceTier *string
+	UpstreamResponseServiceTier   string
+	Stream                        bool
+	Duration                      time.Duration
+	FirstTokenMs                  *int
+	ClientDisconnect              bool
+	ReasoningEffort               *string
+	RequestedReasoningEffort      *string
+	ServiceTier                   *string
 
-	// 图片生成计费字段（图片生成模型使用）
-	ImageCount int // 生成的图片数量
-	// ImageEndpoint 标记请求来自专用图片端点（/v1/images/*、图片模型端点）。
-	// 分组 image_count_billing 开关只对这类请求生效，混合的 Responses/Chat/WS
-	// 请求带图片工具时仍按 token 计费。
-	ImageEndpoint      bool
-	ImageSize          string // 最终计费尺寸 "1K", "2K", "4K"
-	ImageInputSize     string // 请求中的原始图片尺寸
-	ImageOutputSize    string // 上游响应中的图片尺寸
-	ImageOutputSizes   []string
-	ImageSizeSource    string
-	ImageSizeBreakdown map[string]int
-	SearchCount        int
-	AudioUsage         *AudioUsage
-	// CacheStorageTokenHours 显式上下文缓存的存储量（缓存 token 数 × 存储小时数），按计费模型的
-	// 存储单价折算为费用后叠加在 token 费用之上。
-	CacheStorageTokenHours float64
-	// UpstreamPriceMultiplier 是上游按实际请求端点计价相对计费模型价格的倍数（见 VertexUpstreamPriceMultiplier），
-	// 只作用于 token 费用；0 按 1 处理。
+	ImageCount              int
+	ImageEndpoint           bool
+	ImageSize               string
+	ImageInputSize          string
+	ImageOutputSize         string
+	ImageOutputSizes        []string
+	ImageSizeSource         string
+	ImageSizeBreakdown      map[string]int
+	SearchCount             int
+	AudioUsage              *AudioUsage
+	CacheStorageTokenHours  float64
 	UpstreamPriceMultiplier float64
 }
 
-// upstreamPriceFactor 返回 UpstreamPriceMultiplier，未设置时为 1。
 func (r *ForwardResult) upstreamPriceFactor() float64 {
 	if r == nil || r.UpstreamPriceMultiplier <= 0 {
 		return 1
@@ -752,9 +623,6 @@ func (r *ForwardResult) upstreamPriceFactor() float64 {
 	return r.UpstreamPriceMultiplier
 }
 
-// GatewayFailureStage identifies which request stage failed. The zero value is
-// intentionally treated as inference so existing UpstreamFailoverError callers
-// retain their current behavior.
 type GatewayFailureStage string
 
 const (
@@ -763,7 +631,6 @@ const (
 	GatewayFailureStageRequestCompatibility GatewayFailureStage = "request_compatibility"
 )
 
-// GatewayFailureScope identifies whether selecting another account can help.
 type GatewayFailureScope string
 
 const (
@@ -772,8 +639,6 @@ const (
 	GatewayFailureScopeRequest  GatewayFailureScope = "request"
 )
 
-// NextAccountAction is tri-state for backwards compatibility. The zero value
-// means legacy retry behavior; only NextAccountStop explicitly short-circuits.
 type NextAccountAction uint8
 
 const (
@@ -784,28 +649,25 @@ const (
 
 type GatewayFailureReason string
 
-// UpstreamFailoverError indicates an upstream or credential error that may
-// trigger account failover. Additive metadata keeps existing composite literals
-// source-compatible and preserves their legacy retry-next-account behavior.
 type UpstreamFailoverError struct {
 	StatusCode               int
-	ResponseBody             []byte        // 上游响应体，用于错误透传规则匹配
-	ResponseHeaders          http.Header   // 上游响应头，用于透传 cf-ray/cf-mitigated/content-type 等诊断信息
-	ForceCacheBilling        bool          // Antigravity 粘性会话切换时设为 true
-	RetryableOnSameAccount   bool          // 临时性错误（如 Google 间歇性 400、空响应），应在同一账号上重试 N 次再切换
-	SameAccountRetryDelay    time.Duration // 同账号重试的最小间隔；零值使用 handler 默认值
-	SameAccountRetryDeadline time.Time     // 同账号重试截止时间；零值表示仅受 retryLimit 限制
-	SameAccountRetryMax      int           // 可选的错误级同账号重试上限，低于 handler 默认预算时优先采用
-	RequestScopedTransient   bool          // 故障因素与账号无关（如上游按客户端身份/模型容量降载）：可同账号重试，但不得据此对账号做临时封禁
-	SafeToFailoverAfterWrite bool          // 仅写出 SSE 注释等非语义字节时，仍可在同一客户端流中切换账号
-	BoundUpstreamPassthrough bool          // 绑定显式缓存的请求在上游网关账号上收到的 429 / 5xx：反映持有缓存的上游账号状态，原样回写不走错误映射
+	ResponseBody             []byte
+	ResponseHeaders          http.Header
+	ForceCacheBilling        bool
+	RetryableOnSameAccount   bool
+	SameAccountRetryDelay    time.Duration
+	SameAccountRetryDeadline time.Time
+	SameAccountRetryMax      int
+	RequestScopedTransient   bool
+	SafeToFailoverAfterWrite bool
+	BoundUpstreamPassthrough bool
 	Stage                    GatewayFailureStage
 	Scope                    GatewayFailureScope
 	Reason                   GatewayFailureReason
 	NextAccountAction        NextAccountAction
 	ClientStatusCode         int
 	ClientMessage            string
-	StreamFailedFrame        *OpenAIStreamFailedFrame // 触发本次 failover 的流内 failed/error 帧；耗尽时用于错误透传规则匹配
+	StreamFailedFrame        *OpenAIStreamFailedFrame
 }
 
 func (e *UpstreamFailoverError) Error() string {
@@ -826,9 +688,6 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 	return e != nil && e.Stage == GatewayFailureStageAccountAuth
 }
 
-// ShouldReportAccountScheduleFailure prevents provider- and request-scoped
-// credential failures and local request incompatibility from being misattributed
-// to account health. Legacy and inference failures retain their existing behavior.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility {
 		return false
@@ -836,29 +695,19 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
 }
 
-// sseStreamErrorEventError 表示上游 SSE 流体内出现 event:error 帧。
-// RawData 是该事件 data: 行的原始 JSON 字符串
-// （Anthropic 标准结构 {"type":"error","error":{"type":"...","message":"..."}}）。
-// Error() 保持原字符串以兼容现有日志/检索；调用方应通过 errors.As
-// 提取 RawData 并构造 UpstreamFailoverError.ResponseBody。
 type sseStreamErrorEventError struct {
 	RawData string
 }
 
 func (e *sseStreamErrorEventError) Error() string { return "have error in stream" }
 
-// TempUnscheduleRetryableError 对 RetryableOnSameAccount 类型的 failover 错误触发临时封禁。
-// 由 handler 层在同账号重试全部用尽、切换账号时调用。
 func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accountID int64, failoverErr *UpstreamFailoverError) {
 	if failoverErr == nil || !failoverErr.RetryableOnSameAccount {
 		return
 	}
-	// 请求级瞬时故障与账号健康无关：封禁只会把与故障无关的账号一并摘掉，
-	// 而故障因素（客户端身份、模型容量）在下一个账号上完全相同。
 	if failoverErr.RequestScopedTransient {
 		return
 	}
-	// 根据状态码选择封禁策略
 	switch failoverErr.StatusCode {
 	case http.StatusBadRequest:
 		tempUnscheduleGoogleConfigError(ctx, s.accountRepo, accountID, "[handler]")
@@ -867,7 +716,6 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 	}
 }
 
-// GatewayService handles API gateway operations
 type GatewayService struct {
 	accountRepo           AccountRepository
 	groupRepo             GroupRepository
@@ -888,8 +736,8 @@ type GatewayService struct {
 	deferredService       *DeferredService
 	concurrencyService    *ConcurrencyService
 	claudeTokenProvider   *ClaudeTokenProvider
-	sessionLimitCache     SessionLimitCache // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
-	rpmCache              RPMCache          // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
+	sessionLimitCache     SessionLimitCache
+	rpmCache              RPMCache
 	userGroupRateResolver *userGroupRateResolver
 	userGroupRateCache    *gocache.Cache
 	userGroupRateSF       singleflight.Group
@@ -902,13 +750,12 @@ type GatewayService struct {
 	channelService        *ChannelService
 	resolver              *ModelPricingResolver
 	compositeResolver     *CompositeRouteResolver
-	debugGatewayBodyFile  atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
+	debugGatewayBodyFile  atomic.Pointer[os.File]
 	tlsFPProfileService   *TLSFingerprintProfileService
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 }
 
-// NewGatewayService creates a new GatewayService
 func NewGatewayService(
 	accountRepo AccountRepository,
 	groupRepo GroupRepository,
@@ -994,13 +841,11 @@ func NewGatewayService(
 	return svc
 }
 
-// GenerateSessionHash 从预解析请求计算粘性会话 hash
 func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	if parsed == nil {
 		return ""
 	}
 
-	// 1. 最高优先级：从 metadata.user_id 提取 session_xxx
 	if parsed.MetadataUserID != "" {
 		uid := ParseMetadataUserID(parsed.MetadataUserID)
 		if uid != nil && uid.SessionID != "" {
@@ -1018,7 +863,6 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		)
 	}
 
-	// 2. 提取带 cache_control: {type: "ephemeral"} 的内容
 	cacheableContent := s.extractCacheableContent(parsed)
 	if cacheableContent != "" {
 		hash := s.hashContent(cacheableContent)
@@ -1029,9 +873,7 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		return hash
 	}
 
-	// 3. 最后 fallback: 使用 session上下文 + system + 所有消息的完整摘要串
 	var combined strings.Builder
-	// 混入请求上下文区分因子，避免不同用户相同消息产生相同 hash
 	if parsed.SessionContext != nil {
 		_, _ = combined.WriteString(parsed.SessionContext.ClientIP)
 		_, _ = combined.WriteString(":")
@@ -1061,7 +903,6 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	return ""
 }
 
-// BindStickySession sets session -> account binding with standard TTL.
 func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
@@ -1069,12 +910,6 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, stickySessionTTL)
 }
 
-// BindStickySessionUnlessRebound writes the terminal session -> account binding
-// unless another request rebound the key while this one was forwarding. The
-// write only covers values this request may have written itself: a missing key,
-// accountID (only the TTL is refreshed) and the accounts it failed over from.
-// Any other value belongs to another request and survives. Caches without the
-// compare capability fall back to the unconditional write.
 func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
@@ -1086,23 +921,16 @@ func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, gro
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
-// bindGatewayStickySessionDuringSelection preserves the normal eager sticky
-// behavior unless a profit gate is installed. Profit-controlled requests bind
-// only after the terminal post-slot check, otherwise a rejected candidate could
-// overwrite a healthy pre-existing sticky binding.
 func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+	if simpleGroupProbe(ctx) {
+		return nil
+	}
 	if gatewayProfitControlGateActive(ctx) {
 		return nil
 	}
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
-// BindStickySessionAfterProfitAdmission records a terminally admitted
-// account. Without a profit gate it preserves the pre-existing eager binding
-// behavior at the handler bind points. With a gate it never replaces a
-// different binding that already exists: a temporarily ineligible sticky
-// account remains bound and automatically becomes eligible again if its
-// account rate recovers.
 func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
@@ -1112,7 +940,6 @@ func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Conte
 	}
 	existingAccountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
-		// 读失败时无法判断既有绑定，保守跳过而不是冒着覆盖健康绑定的风险写入。
 		slog.Warn("profit_control_sticky_binding_read_failed", "group_id", derefGroupID(groupID), "account_id", accountID, "error", err)
 		return nil
 	}
@@ -1122,8 +949,6 @@ func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Conte
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
-// GetCachedSessionAccountID retrieves the account ID bound to a sticky session.
-// Returns 0 if no binding exists or on error.
 func (s *GatewayService) GetCachedSessionAccountID(ctx context.Context, groupID *int64, sessionHash string) (int64, error) {
 	if sessionHash == "" || s.cache == nil {
 		return 0, nil
@@ -1135,8 +960,6 @@ func (s *GatewayService) GetCachedSessionAccountID(ctx context.Context, groupID 
 	return accountID, nil
 }
 
-// FindGeminiSession 查找 Gemini 会话（基于内容摘要链的 Fallback 匹配）
-// 返回最长匹配的会话信息（uuid, accountID）
 func (s *GatewayService) FindGeminiSession(_ context.Context, groupID int64, prefixHash, digestChain string) (uuid string, accountID int64, matchedChain string, found bool) {
 	if digestChain == "" || s.digestStore == nil {
 		return "", 0, "", false
@@ -1144,7 +967,6 @@ func (s *GatewayService) FindGeminiSession(_ context.Context, groupID int64, pre
 	return s.digestStore.Find(groupID, prefixHash, digestChain)
 }
 
-// SaveGeminiSession 保存 Gemini 会话。oldDigestChain 为 Find 返回的 matchedChain，用于删旧 key。
 func (s *GatewayService) SaveGeminiSession(_ context.Context, groupID int64, prefixHash, digestChain, uuid string, accountID int64, oldDigestChain string) error {
 	if digestChain == "" || s.digestStore == nil {
 		return nil
@@ -1153,7 +975,6 @@ func (s *GatewayService) SaveGeminiSession(_ context.Context, groupID int64, pre
 	return nil
 }
 
-// FindAnthropicSession 查找 Anthropic 会话（基于内容摘要链的 Fallback 匹配）
 func (s *GatewayService) FindAnthropicSession(_ context.Context, groupID int64, prefixHash, digestChain string) (uuid string, accountID int64, matchedChain string, found bool) {
 	if digestChain == "" || s.digestStore == nil {
 		return "", 0, "", false
@@ -1161,7 +982,6 @@ func (s *GatewayService) FindAnthropicSession(_ context.Context, groupID int64, 
 	return s.digestStore.Find(groupID, prefixHash, digestChain)
 }
 
-// SaveAnthropicSession 保存 Anthropic 会话
 func (s *GatewayService) SaveAnthropicSession(_ context.Context, groupID int64, prefixHash, digestChain, uuid string, accountID int64, oldDigestChain string) error {
 	if digestChain == "" || s.digestStore == nil {
 		return nil
@@ -1186,7 +1006,6 @@ func parseRawJSONView(raw []byte) gjson.Result {
 	if len(raw) == 0 {
 		return gjson.Result{}
 	}
-	// 这里只做同步只读解析，避免 gjson.ParseBytes 为大 messages/contents 复制整段 raw。
 	return gjson.Parse(*(*string)(unsafe.Pointer(&raw)))
 }
 
@@ -1368,11 +1187,9 @@ func (s *GatewayService) hashContent(content string) string {
 	return strconv.FormatUint(h, 36)
 }
 
-// GetAccessToken 获取账号凭证
 func (s *GatewayService) GetAccessToken(ctx context.Context, account *Account) (string, string, error) {
 	switch account.Type {
 	case AccountTypeOAuth, AccountTypeSetupToken:
-		// Both oauth and setup-token use OAuth token flow
 		return s.getOAuthToken(ctx, account)
 	case AccountTypeAPIKey:
 		apiKey := account.GetCredential("api_key")
@@ -1381,7 +1198,7 @@ func (s *GatewayService) GetAccessToken(ctx context.Context, account *Account) (
 		}
 		return apiKey, "apikey", nil
 	case AccountTypeBedrock:
-		return "", "bedrock", nil // Bedrock 使用 SigV4 签名或 API Key，由 forwardBedrock 处理
+		return "", "bedrock", nil
 	case AccountTypeServiceAccount:
 		if account.Platform != PlatformAnthropic {
 			return "", "", fmt.Errorf("unsupported service account platform: %s", account.Platform)
@@ -1400,7 +1217,6 @@ func (s *GatewayService) GetAccessToken(ctx context.Context, account *Account) (
 }
 
 func (s *GatewayService) getOAuthToken(ctx context.Context, account *Account) (string, string, error) {
-	// 对于 Anthropic OAuth 账号，使用 ClaudeTokenProvider 获取缓存的 token
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeOAuth && s.claudeTokenProvider != nil {
 		accessToken, err := s.claudeTokenProvider.GetAccessToken(ctx, account)
 		if err != nil {
@@ -1409,7 +1225,6 @@ func (s *GatewayService) getOAuthToken(ctx context.Context, account *Account) (s
 		return accessToken, "oauth", nil
 	}
 
-	// Grok OAuth: prefer access_token from credentials (background refresher keeps it warm).
 	if account.Platform == PlatformGrok && account.Type == AccountTypeOAuth {
 		accessToken := account.GetGrokAccessToken()
 		if accessToken == "" {
@@ -1418,21 +1233,13 @@ func (s *GatewayService) getOAuthToken(ctx context.Context, account *Account) (s
 		return accessToken, "oauth", nil
 	}
 
-	// 其他情况（Gemini 有自己的 TokenProvider，setup-token 类型等）直接从账号读取
 	accessToken := account.GetCredential("access_token")
 	if accessToken == "" {
 		return "", "", errors.New("access_token not found in credentials")
 	}
-	// Token刷新由后台 TokenRefreshService 处理，此处只返回当前token
 	return accessToken, "oauth", nil
 }
 
-// GetAvailableModels returns the list of models available for a group
-// It aggregates model_mapping keys from all schedulable accounts in the group
-
-// DoGrokNativeResponsesJSON POSTs a non-streaming Responses body to the account's
-// Grok upstream and returns the raw JSON body. Used by /v1/web_search.
-// Gin-free: UA is always the pinned Grok CLI identity (resolveGrokUpstreamUserAgent ignores inbound).
 func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account *Account, body []byte) ([]byte, error) {
 	if s == nil || s.httpUpstream == nil {
 		return nil, errors.New("http upstream not configured")
@@ -1445,7 +1252,6 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	}
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
-		// Credential/token failures should try the next Grok account in the pool.
 		return nil, &UpstreamFailoverError{
 			StatusCode: http.StatusUnauthorized,
 			Reason:     GatewayFailureReason("grok_search_token"),
@@ -1501,21 +1307,21 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	return respBytes, nil
 }
 
-// mixedListingAccountAllowed mirrors the mixed-scheduling rule in
-// GeminiMessagesCompatService.listSchedulableAccountsOnce: a gemini group may be
-// served by antigravity accounts, so model listing must consider them too.
 func mixedListingAccountAllowed(groupPlatform string, account *Account) bool {
 	return groupPlatform == PlatformGemini && account.IsMixedSchedulingEnabled()
 }
 
-// mixedListingModelAllowed limits what a mixed-scheduling account may advertise
-// on the group's platform: only gemini-* wire IDs are meaningful on a gemini group.
 func mixedListingModelAllowed(groupPlatform, model string) bool {
 	return groupPlatform == PlatformGemini && isAntigravityGeminiModel(model)
 }
 
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID)
+	ctx = withSimpleGroupModelScope(ctx)
 	cacheKey := modelsListCacheKey(groupID, platform)
+	if snapshot, simple := simpleGroupRouting(ctx); simple {
+		cacheKey += fmt.Sprintf(":simple-v1:%t", snapshot.policy.CrossGroupFallbackEnabled)
+	}
 	if s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if models, ok := cached.([]string); ok {
@@ -1529,7 +1335,10 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	var accounts []Account
 	var err error
 
-	if groupID != nil {
+	if _, simple := simpleGroupRouting(ctx); simple {
+		accounts, err = s.accountRepo.ListSchedulable(ctx)
+		accounts = filterSimpleGroupPool(ctx, accounts)
+	} else if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, *groupID)
 	} else {
 		accounts, err = s.accountRepo.ListSchedulable(ctx)
@@ -1539,9 +1348,6 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		return nil
 	}
 
-	// Filter by platform if specified. Mixed scheduling (a gemini group routing
-	// to antigravity accounts) is honoured here as well, so the advertised list
-	// stays in sync with what the request path can actually serve.
 	if platform != "" {
 		filtered := make([]Account, 0)
 		for _, acc := range accounts {
@@ -1552,25 +1358,16 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		accounts = filtered
 	}
 
-	// Collect unique models from all accounts
 	modelSet := make(map[string]struct{})
 	hasAnyMapping := false
 
 	for _, acc := range accounts {
-		// Default passthrough accepts models independently of model_mapping, so a
-		// stale mapping on a passthrough account must not narrow the public list.
-		// Treat it like an unmapped account: skip its mapping here and let
-		// supplementUnmappedOpenAIModels contribute the default set. Mappings on
-		// the ordinary accounts in the same group still count.
 		if platform == PlatformOpenAI && acc.IsOpenAIPassthroughEnabled() && !acc.IsOpenAIPassthroughModelFilterEnabled() {
 			continue
 		}
 
 		mapping := acc.GetModelMapping()
 		for model := range mapping {
-			// Accounts pulled in through mixed scheduling only contribute the
-			// models that belong to the listing platform (e.g. an antigravity
-			// account's claude-* mappings must not surface on a gemini group).
 			if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
 				continue
 			}
@@ -1579,7 +1376,6 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 
-	// If no account has model_mapping, return nil (use default)
 	if !hasAnyMapping && platform == PlatformOpenAI {
 		models := filterRetiredOpenAIModelIDs(accounts, openai.DefaultModelIDs())
 		if len(models) != len(openai.DefaultModels) {
@@ -1594,7 +1390,6 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		return nil
 	}
 
-	// Convert to slice
 	models := make([]string, 0, len(modelSet))
 	for model := range modelSet {
 		models = append(models, model)
@@ -1604,8 +1399,6 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	if platform == PlatformOpenAI {
 		models = supplementUnmappedOpenAIModels(accounts, models)
 		models = filterRetiredOpenAIModelIDs(accounts, models)
-		// nil means "use defaults" to listing callers; an empty filtered catalog
-		// must remain authoritative instead of resurrecting retired defaults.
 		if len(models) == 0 {
 			return models
 		}
@@ -1633,8 +1426,6 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		}
 	}
 
-	// 归属取决于配置而非运行时健康：限流/临时不可调度不应让同一模型在
-	// 「唯一归属」与「歧义」之间来回翻转，否则配置错误只会间歇暴露。
 	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, &groupID, domain.ConcretePlatformIDs(), false)
 	if err != nil {
 		return CompositeModelOwnership{}, err
@@ -1673,7 +1464,6 @@ func explicitModelMappingClaims(account Account, model string) bool {
 	return ok && strings.TrimSpace(mapped) != ""
 }
 
-// GetCompositeRouteModels returns public IDs from enabled exact composite routes.
 func (s *GatewayService) GetCompositeRouteModels(ctx context.Context, groupID *int64, endpoint string, includeSystemOne bool) ([]string, error) {
 	if s == nil || s.compositeResolver == nil || groupID == nil {
 		return nil, nil
@@ -1688,8 +1478,6 @@ func (s *GatewayService) FilterCompositeCodexModels(ctx context.Context, groupID
 	return s.compositeResolver.FilterCodexModels(ctx, groupID, models)
 }
 
-// GetSchedulablePlatforms returns the concrete platforms that currently have
-// schedulable accounts in the target group.
 func (s *GatewayService) GetSchedulablePlatforms(ctx context.Context, groupID *int64) map[string]struct{} {
 	platforms := make(map[string]struct{})
 	if s == nil || s.accountRepo == nil {
@@ -1723,9 +1511,11 @@ func (s *GatewayService) InvalidateAvailableModelsCache(groupID *int64, platform
 	s.invalidateCompositeModelOwnershipCache(groupID)
 
 	normalizedPlatform := strings.TrimSpace(platform)
-	// 完整匹配时精准失效；否则按维度批量失效。
 	if groupID != nil && normalizedPlatform != "" {
-		s.modelsListCache.Delete(modelsListCacheKey(groupID, normalizedPlatform))
+		key := modelsListCacheKey(groupID, normalizedPlatform)
+		s.modelsListCache.Delete(key)
+		s.modelsListCache.Delete(key + ":simple-v1:false")
+		s.modelsListCache.Delete(key + ":simple-v1:true")
 		return
 	}
 
@@ -1742,7 +1532,8 @@ func (s *GatewayService) InvalidateAvailableModelsCache(groupID *int64, platform
 		if groupID != nil && groupPart != targetGroup {
 			continue
 		}
-		if normalizedPlatform != "" && parts[1] != normalizedPlatform {
+		cachedPlatform, _, _ := strings.Cut(parts[1], ":simple-v1:")
+		if normalizedPlatform != "" && cachedPlatform != normalizedPlatform {
 			continue
 		}
 		s.modelsListCache.Delete(key)
@@ -1771,22 +1562,15 @@ func (s *GatewayService) invalidateCompositeModelOwnershipCache(groupID *int64) 
 
 const debugGatewayBodyDefaultFilename = "gateway_debug.log"
 
-// initDebugGatewayBodyFile 初始化网关调试日志文件。
-//
-//   - "1"/"true" 等布尔值 → 当前目录下 gateway_debug.log
-//   - 已有目录路径        → 该目录下 gateway_debug.log
-//   - 其他               → 视为完整文件路径
 func (s *GatewayService) initDebugGatewayBodyFile(path string) {
 	if parseDebugEnvBool(path) {
 		path = debugGatewayBodyDefaultFilename
 	}
 
-	// 如果 path 指向一个已存在的目录，自动追加默认文件名
 	if info, err := os.Stat(path); err == nil && info.IsDir() { //nolint:gosec // G703: path 仅来自启动环境变量 SUB2API_DEBUG_GATEWAY_BODY（运维配置），非请求输入
 		path = filepath.Join(path, debugGatewayBodyDefaultFilename)
 	}
 
-	// 确保父目录存在
 	if dir := filepath.Dir(path); dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil { //nolint:gosec // G703: 同上
 			slog.Error("failed to create gateway debug log directory", "dir", dir, "error", err)
@@ -1803,15 +1587,6 @@ func (s *GatewayService) initDebugGatewayBodyFile(path string) {
 	slog.Info("gateway debug logging enabled", "path", path)
 }
 
-// debugLogGatewaySnapshot 将网关请求的完整快照（headers + body）写入独立的调试日志文件，
-// 用于对比客户端原始请求和上游转发请求。
-//
-// 启用方式（环境变量）：
-//
-//	SUB2API_DEBUG_GATEWAY_BODY=1                          # 写入 gateway_debug.log
-//	SUB2API_DEBUG_GATEWAY_BODY=/tmp/gateway_debug.log     # 写入指定路径
-//
-// tag: "CLIENT_ORIGINAL" 或 "UPSTREAM_FORWARD"
 func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header, body []byte, extra map[string]string) {
 	f := s.debugGatewayBodyFile.Load()
 	if f == nil {
@@ -1822,7 +1597,6 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 	ts := time.Now().Format("2006-01-02 15:04:05.000")
 	fmt.Fprintf(&buf, "\n========== [%s] %s ==========\n", ts, tag)
 
-	// 1. context
 	if len(extra) > 0 {
 		fmt.Fprint(&buf, "--- context ---\n")
 		extraKeys := make([]string, 0, len(extra))
@@ -1835,7 +1609,6 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 		}
 	}
 
-	// 2. headers（按真实 Claude CLI wire 顺序排列，便于与抓包对比；auth 脱敏）
 	fmt.Fprint(&buf, "--- headers ---\n")
 	for _, k := range sortHeadersByWireOrder(headers) {
 		for _, v := range headers[k] {
@@ -1843,7 +1616,6 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 		}
 	}
 
-	// 3. body（完整输出，格式化 JSON 便于 diff）
 	fmt.Fprint(&buf, "--- body ---\n")
 	if len(body) == 0 {
 		fmt.Fprint(&buf, "  (empty)\n")
@@ -1852,11 +1624,9 @@ func (s *GatewayService) debugLogGatewaySnapshot(tag string, headers http.Header
 		if json.Indent(&pretty, body, "  ", "  ") == nil {
 			fmt.Fprintf(&buf, "  %s\n", pretty.Bytes())
 		} else {
-			// JSON 格式化失败时原样输出
 			fmt.Fprintf(&buf, "  %s\n", body)
 		}
 	}
 
-	// 写入文件（调试用，并发写入可能交错但不影响可读性）
 	_, _ = f.WriteString(buf.String())
 }
