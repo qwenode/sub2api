@@ -23,10 +23,20 @@ spec.loader.exec_module(release)
 class ReleaseMatrixTest(unittest.TestCase):
     def setUp(self):
         self.previous = Path.cwd()
-        self.temp = tempfile.TemporaryDirectory()
+        temp_root = ROOT / '.rcode/tmp'
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=temp_root)
         self.addCleanup(self.temp.cleanup)
         os.chdir(self.temp.name)
         self.addCleanup(os.chdir, self.previous)
+        if os.name == 'nt' and not shutil.which('bash'):
+            git = shutil.which('git')
+            if git:
+                git_bin = Path(git).resolve().parents[1] / 'bin'
+                if (git_bin / 'bash.exe').is_file():
+                    environment = patch.dict(os.environ, {'PATH': str(git_bin) + os.pathsep + os.environ['PATH']})
+                    environment.start()
+                    self.addCleanup(environment.stop)
         for name in ('.goreleaser.yaml', '.goreleaser.simple.yaml'):
             shutil.copyfile(ROOT / name, name)
         Path('backend/cmd/server').mkdir(parents=True)
@@ -60,7 +70,7 @@ class ReleaseMatrixTest(unittest.TestCase):
     def test_leaf_keeps_packaging_and_selects_only_one_target(self):
         original = release.config()
         release.generate_config(argparse.Namespace(mode='build', simple=False, goos='darwin', goarch='arm64', output='leaf.yaml'))
-        leaf = yaml.safe_load(Path('leaf.yaml').read_text())
+        leaf = yaml.safe_load(Path('leaf.yaml').read_text(encoding='utf-8'))
         self.assertEqual(leaf['builds'][0]['goos'], ['darwin'])
         self.assertEqual(leaf['builds'][0]['goarch'], ['arm64'])
         self.assertEqual(leaf['builds'][0]['ignore'], [])
@@ -74,7 +84,7 @@ class ReleaseMatrixTest(unittest.TestCase):
             with self.subTest(simple=simple):
                 original = release.config(simple)
                 release.generate_config(argparse.Namespace(mode='publish', simple=simple, output='publisher.yaml'))
-                data = yaml.safe_load(Path('publisher.yaml').read_text())
+                data = yaml.safe_load(Path('publisher.yaml').read_text(encoding='utf-8'))
                 self.assertTrue(data['builds'][0]['skip'])
                 self.assertFalse(data['archives'])
                 self.assertFalse(data['dockers'])
@@ -115,11 +125,15 @@ class ReleaseMatrixTest(unittest.TestCase):
         Path('deploy/docker-entrypoint.sh').write_text('#!/bin/sh\nexec /app/sub2api\n')
         Path('backend/resources').mkdir()
         Path('backend/resources/data').write_text('fixture')
-        release.contexts(args)
+        with patch.object(Path, 'chmod', autospec=True, side_effect=Path.chmod) as chmod:
+            release.contexts(args)
+        self.assertEqual(chmod.call_count, 2)
         for arch in ('amd64', 'arm64'):
             binary = Path('contexts') / arch / 'sub2api'
             self.assertEqual(binary.read_bytes(), b'fixture')
-            self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+            chmod.assert_any_call(binary, 0o755)
+            if os.name != 'nt':
+                self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
 
     def test_tag_push_requires_committed_version_to_match_tag(self):
         release.VERSION_FILE.write_text('9.8.6\n')
