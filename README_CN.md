@@ -760,6 +760,7 @@ OAuth / Setup Token 的 1.5、2、2.5 和 2.6 图片请求使用 Codex 原生 Im
 
 - 启用方式：设置环境变量 `RUN_MODE=simple`
 - 默认严格按 API Key 绑定的分组调度。可在**系统设置 > 网关服务 > 网关调度设置**开启**允许跨组兜底**，仍先尝试本组；本组没有即时可用名额时，立即尝试同平台其他账号，两边都忙时优先按本组计划排队。原有混合调度仍需账号主动开启。保存后无需重启，其他实例最多 60 秒对新请求生效。
+- 设置 `SIMPLE_MODE_GROUP_ISOLATION=true`（或 YAML `simple_mode.group_isolation: true`）会强制严格分组，即使后台开启**允许跨组兜底**也不会跨组。保持默认 `false` 时，跨组兜底由后台设置控制。
 - 未绑定组的 Key 仍需单独开启**允许未分组 Key 调度**，其本组仅包含未分组账号。新开关不改变标准模式或计费行为。
 - 默认每次启动会补齐默认分组。设置 `SIMPLE_MODE_AUTO_CREATE_DEFAULT_GROUPS=false`（或 YAML `simple_mode.auto_create_default_groups: false`）可自行管理分组。默认值为 `true`；关闭后不删除已有分组，不改变运行时自动绑定或管理员并发设置。
 - 功能差异：隐藏 SaaS 相关功能，跳过计费流程

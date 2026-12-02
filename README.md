@@ -744,6 +744,7 @@ Simple Mode is designed for individual developers or internal teams who want qui
 
 - Enable: Set environment variable `RUN_MODE=simple`
 - Scheduling is strictly limited to the API key’s group by default. In **System Settings > Gateway Service > Gateway Scheduling**, enable **Allow cross-group fallback** to try the key’s group first, then immediately try other accounts on the same platform if that group has no available capacity. If neither pool has capacity, the key’s own group’s wait plan takes precedence. Existing opt-in mixed scheduling remains applicable. Saving requires no restart; other instances pick up the setting for new requests within 60 seconds.
+- Set `SIMPLE_MODE_GROUP_ISOLATION=true` (or YAML `simple_mode.group_isolation: true`) to enforce strict isolation even when **Allow cross-group fallback** is enabled. Leave it at its default `false` to control fallback through System Settings.
 - Ungrouped keys still require the separate **Allow Ungrouped Key Scheduling** permission. Their primary pool contains only ungrouped accounts. This setting does not change Standard Mode or billing.
 - Default groups are seeded on each startup. Set `SIMPLE_MODE_AUTO_CREATE_DEFAULT_GROUPS=false` (or YAML `simple_mode.auto_create_default_groups: false`) to manage groups yourself. The default is `true`; disabling it does not delete existing groups or change runtime auto-binding or admin concurrency setup.
 - Difference: Hides SaaS-related features and skips billing process

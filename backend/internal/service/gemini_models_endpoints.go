@@ -123,7 +123,7 @@ func (s *GeminiMessagesCompatService) selectAccountForModelsEndpointsInGroupPool
 	if selected == nil {
 		return nil, fmt.Errorf("%w: no available Gemini accounts", ErrNoAvailableAccounts)
 	}
-	return s.hydrateSelectedAccount(ctx, selected)
+	return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
 }
 
 func modelsEndpointAccountRank(a *Account) int {

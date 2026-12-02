@@ -24,6 +24,9 @@ func (s *SettingService) GetSimpleModeGroupRoutingPolicy(ctx context.Context) Si
 		return policy
 	}
 	policy.Simple = true
+	if s.cfg.SimpleModeGroupIsolationEnabled() {
+		return policy
+	}
 	if s.settingRepo == nil {
 		return policy
 	}

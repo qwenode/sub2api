@@ -553,7 +553,7 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 		}
 		return 0, nil, "", nil
 	}
-	if _, simple := simpleGroupRouting(ctx); simple && !s.openAIAccountMatchesSchedulingGroup(ctx, account, groupID) {
+	if _, simple := simpleGroupRouting(ctx); (simple || s.cfg.SimpleModeGroupIsolationEnabled()) && !s.openAIAccountMatchesSchedulingGroup(ctx, account, groupID) {
 		return 0, nil, "", nil
 	}
 	if !account.IsOpenAIApiKey() && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {

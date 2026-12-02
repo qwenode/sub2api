@@ -59,10 +59,12 @@ func TestAlphaSearchBadRequestFailover(t *testing.T) {
 		{"oauth passes through", 2, 2, 2, service.AccountTypeOAuth, []int64{1}, http.StatusBadRequest, alphaSearchRejection(1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			group := &service.Group{ID: 42, Platform: service.PlatformOpenAI}
 			repo := &openAIWSFailoverHandlerAccountRepoStub{}
 			for i := 1; i <= tc.accountCount; i++ {
 				account := newPinnedCodexAccount(int64(i), service.StatusActive, true, false)
 				account.Concurrency = 0
+				account.GroupIDs = []int64{group.ID}
 				account.Credentials["pool_mode"] = true
 				account.Credentials["pool_mode_retry_status_codes"] = []any{400}
 				repo.accounts = append(repo.accounts, account)
@@ -84,7 +86,6 @@ func TestAlphaSearchBadRequestFailover(t *testing.T) {
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(`{"model":"gpt-5.6-sol","commands":{"search_query":[{"q":"news"}]}}`))
-			group := &service.Group{ID: 42, Platform: service.PlatformOpenAI}
 			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 2}})
 			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 2})
 

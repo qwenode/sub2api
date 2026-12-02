@@ -34,6 +34,9 @@ func ensureSimpleGroupRoutingPolicy(ctx context.Context, cfg *config.Config, set
 	}
 	policy := settings.GetSimpleModeGroupRoutingPolicy(ctx)
 	policy.Simple = true
+	if cfg.SimpleModeGroupIsolationEnabled() {
+		policy.CrossGroupFallbackEnabled = false
+	}
 	return context.WithValue(ctx, simpleGroupRoutingContextKey{}, simpleGroupRoutingSnapshot{policy: policy, groupID: derefGroupID(groupID)})
 }
 

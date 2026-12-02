@@ -27,7 +27,7 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 	queryGroupID := groupID
 	includeGrouped := false
 	ctx = withSimpleGroupModelScope(ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID))
-	if _, simple := simpleGroupRouting(ctx); simple {
+	if s.cfg.UsesSharedSimpleModePool() {
 		queryGroupID = nil
 		includeGrouped = true
 	}
