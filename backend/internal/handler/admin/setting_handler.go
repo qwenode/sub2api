@@ -16,13 +16,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// semverPattern 预编译 semver 格式校验正则
 var semverPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
-// menuItemIDPattern validates custom menu item IDs: alphanumeric, hyphens, underscores only.
 var menuItemIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-// generateMenuItemID generates a short random hex ID for a custom menu item.
 func generateMenuItemID() (string, error) {
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
@@ -49,7 +46,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// SettingHandler 系统设置处理器
 type SettingHandler struct {
 	settingService           *service.SettingService
 	emailService             *service.EmailService
@@ -64,7 +60,6 @@ type SettingHandler struct {
 	userService              *service.UserService
 }
 
-// NewSettingHandler 创建系统设置处理器
 func NewSettingHandler(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, userAttributeService *service.UserAttributeService) *SettingHandler {
 	return &SettingHandler{
 		settingService:       settingService,
@@ -77,29 +72,19 @@ func NewSettingHandler(settingService *service.SettingService, emailService *ser
 	}
 }
 
-// SetNotificationEmailService attaches the notification template service without changing
-// the constructor signature used by existing unit tests.
 func (h *SettingHandler) SetNotificationEmailService(notificationEmailService *service.NotificationEmailService) {
 	h.notificationEmailService = notificationEmailService
 }
 
-// SetAliyunCaptchaService attaches the Aliyun captcha credential validator without
-// changing the constructor signature used by existing unit tests.
 func (h *SettingHandler) SetAliyunCaptchaService(aliyunCaptchaService *service.AliyunCaptchaService) {
 	h.aliyunCaptchaService = aliyunCaptchaService
 }
 
-// SetStepUpDeps attaches the services backing the step-up switch preconditions
-// (enable requires the acting admin to have TOTP enabled; disable is itself a
-// step-up gated operation), without changing the constructor signature used by
-// existing unit tests.
 func (h *SettingHandler) SetStepUpDeps(totpService *service.TotpService, userService *service.UserService) {
 	h.totpService = totpService
 	h.userService = userService
 }
 
-// GetSettings 获取所有系统设置
-// GET /api/v1/admin/settings
 func (h *SettingHandler) GetSettings(c *gin.Context) {
 	settings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
@@ -112,7 +97,6 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		return
 	}
 
-	// Check if ops monitoring is enabled (respects config.ops.enabled)
 	opsEnabled := h.opsService != nil && h.opsService.IsMonitoringEnabled(c.Request.Context())
 	defaultSubscriptions := make([]dto.DefaultSubscriptionSetting, 0, len(settings.DefaultSubscriptions))
 	for _, sub := range settings.DefaultSubscriptions {
@@ -122,7 +106,6 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		})
 	}
 
-	// Load payment config
 	var paymentCfg *service.PaymentConfig
 	if h.paymentConfigService != nil {
 		paymentCfg, _ = h.paymentConfigService.GetPaymentConfig(c.Request.Context())
@@ -288,6 +271,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		MinClaudeCodeVersion:                                   settings.MinClaudeCodeVersion,
 		MaxClaudeCodeVersion:                                   settings.MaxClaudeCodeVersion,
 		AllowUngroupedKeyScheduling:                            settings.AllowUngroupedKeyScheduling,
+		SimpleModeCrossGroupFallbackEnabled:                    settings.SimpleModeCrossGroupFallbackEnabled,
 		BackendModeEnabled:                                     settings.BackendModeEnabled,
 		OpenAITTFTMode:                                         settings.OpenAITTFTMode,
 		EnableFingerprintUnification:                           settings.EnableFingerprintUnification,
@@ -403,14 +387,12 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		AllowUserViewErrorRequests:  settings.AllowUserViewErrorRequests,
 	}
 
-	// OpenAI fast policy (stored under a dedicated setting key)
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)
 	} else if fastPolicy != nil {
 		payload.OpenAIFastPolicySettings = openaiFastPolicySettingsToDTO(fastPolicy)
 	}
 
-	// Default platform quotas（JSON map）
 	if platformQuotas, err := h.settingService.GetDefaultPlatformQuotas(c.Request.Context()); err != nil {
 		slog.Error("default_platform_quotas_get_failed", "error", err)
 	} else {
@@ -420,7 +402,6 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 	response.Success(c, systemSettingsResponseData(payload, authSourceDefaults))
 }
 
-// openaiFastPolicySettingsToDTO converts service -> dto for OpenAI fast policy.
 func openaiFastPolicySettingsToDTO(s *service.OpenAIFastPolicySettings) *dto.OpenAIFastPolicySettings {
 	if s == nil {
 		return nil
@@ -432,12 +413,6 @@ func openaiFastPolicySettingsToDTO(s *service.OpenAIFastPolicySettings) *dto.Ope
 	return &dto.OpenAIFastPolicySettings{Rules: rules}
 }
 
-// openaiFastPolicySettingsFromDTO converts dto -> service for OpenAI fast policy.
-//
-// 规范化 ServiceTier：在 DTO 进入 service 层之前统一把空字符串归一为
-// service.OpenAIFastTierAny ("all")，避免管理员保存时空串与 "all" 同时
-// 表达"匹配任意 tier"造成数据库取值的二义性。其它非空值原样透传，由
-// service.SetOpenAIFastPolicySettings 负责合法值校验。
 func openaiFastPolicySettingsFromDTO(s *dto.OpenAIFastPolicySettings) *service.OpenAIFastPolicySettings {
 	if s == nil {
 		return nil
