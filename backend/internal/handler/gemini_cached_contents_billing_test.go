@@ -34,9 +34,8 @@ const (
 )
 
 type cachedBillingRepo struct {
-	mu      sync.Mutex
-	records map[string]*service.GeminiCachedContent
-	// mutations 按记录 id 保存修改意图。
+	mu         sync.Mutex
+	records    map[string]*service.GeminiCachedContent
 	mutations  map[int64]cachedBillingMutation
 	failCommit bool
 	nextID     int64
@@ -73,7 +72,6 @@ func (r *cachedBillingRepo) ListForOwner(context.Context, int64, int64, time.Tim
 	return nil, nil
 }
 
-// liveLocked 返回未删除的记录；调用方须持有 mu。
 func (r *cachedBillingRepo) liveLocked(id int64) *service.GeminiCachedContent {
 	for _, deleted := range r.deleted {
 		if deleted == id {
@@ -159,7 +157,6 @@ func (r *cachedBillingRepo) SoftDelete(_ context.Context, id int64) error {
 	return nil
 }
 
-// pendingMutation 返回记录是否有未清除的修改意图。
 func (r *cachedBillingRepo) pendingMutation(id int64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -167,7 +164,6 @@ func (r *cachedBillingRepo) pendingMutation(id int64) bool {
 	return pending
 }
 
-// expireLease 让记录上的修改意图租约立即过期。
 func (r *cachedBillingRepo) expireLease(id int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -192,13 +188,11 @@ func (r *cachedBillingAccountRepo) GetByID(_ context.Context, id int64) (*servic
 
 type cachedBillingUpstream struct {
 	service.HTTPUpstream
-	mu         sync.Mutex
-	createBody string
-	calls      []string
-	// patchTTLs 按顺序记录 PATCH 请求体中的 ttl。
-	patchTTLs  []string
-	beforePost func(n int)
-	// failures 按请求方法返回上游错误响应；transportErrors 按请求方法返回传输层错误（上游结果未知）。
+	mu              sync.Mutex
+	createBody      string
+	calls           []string
+	patchTTLs       []string
+	beforePost      func(n int)
 	failures        map[string]cachedBillingUpstreamFailure
 	transportErrors map[string]error
 }
@@ -305,7 +299,6 @@ type cachedBillingEnv struct {
 	usage    *cachedBillingUsageRepo
 	apiKey   *service.APIKey
 	group    *service.Group
-	// accounts 是调度快照桩直接返回的账号对象，测试可改其凭据。
 	accounts map[int64]*service.Account
 }
 
@@ -345,7 +338,7 @@ func newCachedBillingEnv(t *testing.T, balance float64, accountIDs ...int64) *ca
 	gw := service.NewGatewayService(nil, &fakeGroupRepo{group: group}, usage, nil, userRepo, nil, nil, nil, cfg, snapshot, nil,
 		billing, nil, &service.BillingCacheService{}, nil, nil, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	upstream := &cachedBillingUpstream{}
-	compat := service.NewGeminiMessagesCompatService(&cachedBillingAccountRepo{accounts: accounts}, nil, nil, nil, nil, nil, upstream, nil, cfg)
+	compat := service.NewGeminiMessagesCompatService(&cachedBillingAccountRepo{accounts: accounts}, nil, nil, nil, nil, nil, upstream, nil, cfg, nil)
 	repo := &cachedBillingRepo{records: map[string]*service.GeminiCachedContent{}, mutations: map[int64]cachedBillingMutation{}}
 	h := &GatewayHandler{
 		gatewayService:             gw,
@@ -358,8 +351,6 @@ func newCachedBillingEnv(t *testing.T, balance float64, accountIDs ...int64) *ca
 	return &cachedBillingEnv{h: h, repo: repo, upstream: upstream, usage: usage, apiKey: apiKey, group: group, accounts: accounts}
 }
 
-// TestGeminiExplicitCacheExclusions_FiltersUnsupportedAccountsFromSnapshot 候选过滤直接按快照里的凭据判定：
-// 第三方地址且未声明上游显式缓存的 Key 账号在选号前就被排除，官方地址与声明了上游显式缓存的账号保留。
 func TestGeminiExplicitCacheExclusions_FiltersUnsupportedAccountsFromSnapshot(t *testing.T) {
 	env := newCachedBillingEnv(t, 500, 900, 901, 902)
 	env.accounts[901].Credentials["base_url"] = "https://third.example.com"
@@ -389,7 +380,6 @@ func (e *cachedBillingEnv) serve(method, target, body string, params gin.Params,
 	return rec
 }
 
-// waitForUsage 等待异步计费任务落库（无 worker 池时同步执行，直接返回）。
 func (e *cachedBillingEnv) waitForUsage(t *testing.T, n int) []float64 {
 	t.Helper()
 	require.Eventually(t, func() bool { return len(e.usage.totals()) >= n }, time.Second, 10*time.Millisecond)
@@ -415,8 +405,6 @@ func (e *cachedBillingEnv) patch() *httptest.ResponseRecorder {
 		gin.Params{{Key: "cacheID", Value: "abc"}}, e.h.GeminiCachedContentsPatch)
 }
 
-// TestGeminiCachedContentsPatch_UsesChannelUsageRecordedAtCreate 延长有效期沿用创建时的渠道计费口径：
-// 计费模型来源为请求模型时按别名定价，用量记录带渠道 ID。
 func TestGeminiCachedContentsPatch_UsesChannelUsageRecordedAtCreate(t *testing.T) {
 	env := newCachedBillingEnv(t, 500, 900)
 	env.seed(time.Now().Add(time.Hour))
@@ -488,7 +476,6 @@ func (e *cachedBillingEnv) patchTTL(id, ttl string) *httptest.ResponseRecorder {
 		gin.Params{{Key: "cacheID", Value: id}}, e.h.GeminiCachedContentsPatch)
 }
 
-// requireTTLNear 断言发往上游的 ttl（"Ns"）与 want 相差不超过 5 秒。
 func requireTTLNear(t *testing.T, ttl string, want time.Duration) {
 	t.Helper()
 	seconds, err := strconv.ParseInt(strings.TrimSuffix(ttl, "s"), 10, 64)
@@ -496,8 +483,6 @@ func requireTTLNear(t *testing.T, ttl string, want time.Duration) {
 	require.InDelta(t, want.Seconds(), float64(seconds), 5, ttl)
 }
 
-// 同一缓存的修改串行执行：第一个 PATCH 的上游调用返回前，第二个 PATCH 直接得到 409 且不调用上游，
-// 本地到期时间与上游最后生效的修改一致，只按第一个 PATCH 实际推进的时长收费。
 func TestGeminiCachedContentsPatch_ConcurrentUpdateConflictsAndKeepsUpstreamInSync(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.seed(time.Now().Add(time.Hour))
@@ -519,8 +504,6 @@ func TestGeminiCachedContentsPatch_ConcurrentUpdateConflictsAndKeepsUpstreamInSy
 	require.InDelta(t, cachedBillingTokens*cachedBillingStoragePrice, totals[0], cachedBillingTokens*cachedBillingStoragePrice*time.Minute.Hours(), "只收推进的 1 小时")
 }
 
-// 上游已修改但本地写回失败：不计费并保留修改意图；租约内的修改返回 409，
-// 租约过期后后台恢复把上游有效期回滚到修改前的到期时间并清除意图。
 func TestGeminiCachedContentsPatch_CommitFailureRollsBackUpstreamWithoutCharge(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	baseline := time.Now().Add(time.Hour)
@@ -547,7 +530,6 @@ func TestGeminiCachedContentsPatch_CommitFailureRollsBackUpstreamWithoutCharge(t
 	require.Empty(t, env.usage.totals())
 }
 
-// 租约过期的遗留修改意图在下一次修改前先回滚，随后的修改按修改前的到期时间计费。
 func TestGeminiCachedContentsPatch_StaleMutationRolledBackBeforeNextUpdate(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	baseline := time.Now().Add(time.Hour)
@@ -567,7 +549,6 @@ func TestGeminiCachedContentsPatch_StaleMutationRolledBackBeforeNextUpdate(t *te
 	require.InDelta(t, cachedBillingTokens*cachedBillingStoragePrice*23, totals[0], 0.01)
 }
 
-// 上游结果未知（传输层错误）时保留修改意图等待回滚；上游明确拒绝时清除修改意图。两种情况都不收费。
 func TestGeminiCachedContentsPatch_MutationKeptOnlyWhenUpstreamOutcomeUnknown(t *testing.T) {
 	t.Run("transport error", func(t *testing.T) {
 		env := newCachedBillingEnv(t, 1000, 900)
@@ -590,7 +571,6 @@ func TestGeminiCachedContentsPatch_MutationKeptOnlyWhenUpstreamOutcomeUnknown(t 
 	})
 }
 
-// 修改前的到期时间已过：恢复时删除上游缓存与本地记录。
 func TestGeminiCachedContentMutationRecovery_DeletesUpstreamWhenBaselineExpired(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.seed(time.Now().Add(-time.Minute))
@@ -604,7 +584,6 @@ func TestGeminiCachedContentMutationRecovery_DeletesUpstreamWhenBaselineExpired(
 	require.Equal(t, []int64{100}, env.repo.deleted)
 }
 
-// cachedBillingReservationCache 是启用在途预留时的计费缓存桩：余额与订阅用量取固定值，各维度预留按 key 记账。
 type cachedBillingReservationCache struct {
 	service.BillingCache
 	mu       sync.Mutex
@@ -677,8 +656,6 @@ func enableCachedBillingReservations(t *testing.T, env *cachedBillingEnv, cache 
 	env.h.billingCacheService = bcs
 }
 
-// 确定金额的续期费按 API Key 与余额维度预留：第一笔续期（约 $103.5）尚未入账时，
-// 第二个缓存的续期超出 Key 剩余额度或余额，在调用上游前被拒绝。
 func TestGeminiCachedContentsPatch_UnsettledChargeHoldsKeyQuotaAndBalance(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -708,7 +685,6 @@ func TestGeminiCachedContentsPatch_UnsettledChargeHoldsKeyQuotaAndBalance(t *tes
 	}
 }
 
-// 订阅模式的确定金额费用按订阅维度预留：第一笔未入账时第二笔超出日剩余额度被拒绝，释放后放行。
 func TestReserveGeminiCachedContentCharge_UnsettledChargeHoldsSubscriptionHeadroom(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	limit := 110.0
@@ -747,7 +723,6 @@ func TestGeminiCachedContentsPatch_UnaffordableExtensionRejectedBeforeUpstream(t
 	require.Empty(t, env.usage.totals())
 }
 
-// 上游对缓存不存在的响应：AI Studio 403；Vertex 缓存资源接口 404，文案含上游缓存数字 ID。
 var cachedBillingUpstreamNotFoundCases = []struct {
 	name    string
 	failure cachedBillingUpstreamFailure
@@ -791,8 +766,6 @@ func TestGeminiCachedContentsDelete_UpstreamNotFoundStillForgets(t *testing.T) {
 	}
 }
 
-// 持有账号暂时不支持显式缓存（能力被关闭）时，恢复流程不能把修改意图当作已回滚而清除；
-// 能力恢复后再回滚上游并清除意图。
 func TestGeminiCachedContentMutationRecovery_KeepsIntentWhileAccountCannotCache(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.accounts[900].Credentials["base_url"] = "https://gw.example.com"
@@ -826,8 +799,6 @@ func TestGeminiCachedContentMutationRecovery_KeepsIntentWhileAccountCannotCache(
 	require.Empty(t, env.usage.totals())
 }
 
-// 持有账号长期不支持显式缓存，且修改前到期时间加上单次最长有效期都已过去：上游缓存必已自行过期，
-// 恢复流程不再保留意图，直接移除本地记录。
 func TestGeminiCachedContentMutationRecovery_AbandonsIntentOnceUpstreamMustHaveExpired(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.accounts[900].Credentials["base_url"] = "https://gw.example.com"
@@ -839,7 +810,6 @@ func TestGeminiCachedContentMutationRecovery_AbandonsIntentOnceUpstreamMustHaveE
 	env.repo.expireLease(100)
 	env.accounts[900].Credentials[service.GeminiExplicitCacheUpstreamCredentialKey] = false
 
-	// 修改前到期时间 + 24h 上限 + 1h 容忍仍未过去：保留意图。
 	env.repo.records["abc"].ExpireTime = time.Now().Add(-20 * time.Hour)
 	recovered, err := env.h.geminiCachedContentService.RecoverStaleMutations(context.Background())
 	require.Error(t, err)
@@ -862,7 +832,6 @@ func TestGeminiCachedContentMutationRecovery_AbandonsIntentOnceUpstreamMustHaveE
 	require.Zero(t, recovered, "作废的记录不再被选中")
 }
 
-// 作废判定的边界：默认上限 24h 加 1h 容忍；配置上限低于 24h 时仍按 24h 兜底。
 func TestGeminiCachedContentMutationRecovery_AbandonBoundary(t *testing.T) {
 	disableCache := func(env *cachedBillingEnv) {
 		env.accounts[900].Credentials["base_url"] = "https://gw.example.com"
@@ -887,7 +856,7 @@ func TestGeminiCachedContentMutationRecovery_AbandonBoundary(t *testing.T) {
 		disableCache(env)
 		cfg := &config.Config{}
 		cfg.Gateway.GeminiCachedContentMaxTTLSeconds = 3600
-		compat := service.NewGeminiMessagesCompatService(&cachedBillingAccountRepo{accounts: env.accounts}, nil, nil, nil, nil, nil, env.upstream, nil, cfg)
+		compat := service.NewGeminiMessagesCompatService(&cachedBillingAccountRepo{accounts: env.accounts}, nil, nil, nil, nil, nil, env.upstream, nil, cfg, nil)
 		svc := service.NewGeminiCachedContentService(env.repo, compat, cfg)
 
 		recovered, err := svc.RecoverStaleMutations(context.Background())
@@ -904,7 +873,6 @@ func TestGeminiCachedContentMutationRecovery_AbandonBoundary(t *testing.T) {
 	})
 }
 
-// 持有账号可用但上游回滚持续失败（如 Key 已失效）：上游缓存必已自行过期后不再重试，移除本地记录。
 func TestGeminiCachedContentMutationRecovery_AbandonsIntentWhenRollbackKeepsFailing(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.seed(time.Now().Add(-time.Minute))
@@ -929,7 +897,6 @@ func TestGeminiCachedContentMutationRecovery_AbandonsIntentWhenRollbackKeepsFail
 	require.Empty(t, env.usage.totals())
 }
 
-// 持有账号已删除时没有凭据可回滚上游：恢复流程移除本地记录并清除意图，不再重试。
 func TestGeminiCachedContentMutationRecovery_ForgetsRecordWhenAccountDeleted(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.seed(time.Now().Add(time.Hour))

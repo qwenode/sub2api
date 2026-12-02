@@ -43,7 +43,7 @@ func TestGeminiV1BetaListModels_ForcedAntigravityAppliesAllowlist(t *testing.T) 
 	key, _ := middleware.GetAPIKeyFromContext(c)
 	key.GroupID = &groupID
 	repo := &geminiAllowlistAccountRepoStub{}
-	(&GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil)}).GeminiV1BetaListModels(c)
+	(&GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)}).GeminiV1BetaListModels(c)
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	var got antigravity.GeminiModelsListResponse
@@ -59,8 +59,6 @@ func TestGeminiModelAllowlist_DisabledPreservesNativeResponse(t *testing.T) {
 	require.Equal(t, body, filtered)
 }
 
-// TestGeminiV1BetaHandler_PlatformRoutingInvariant 文档化并验证 Handler 层的平台路由逻辑不变量
-// 该测试确保 gemini 和 antigravity 平台的路由逻辑符合预期
 func TestGeminiV1BetaHandler_PlatformRoutingInvariant(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -84,7 +82,6 @@ func TestGeminiV1BetaHandler_PlatformRoutingInvariant(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// 模拟 GeminiV1BetaModels 中的路由决策 (lines 199-205 in gemini_v1beta_handler.go)
 			var routedService string
 			if tt.platform == service.PlatformAntigravity {
 				routedService = "AntigravityGatewayService.ForwardGemini"
@@ -99,8 +96,6 @@ func TestGeminiV1BetaHandler_PlatformRoutingInvariant(t *testing.T) {
 	}
 }
 
-// TestGeminiV1BetaHandler_ListModelsAntigravityFallback 验证 ListModels 的 antigravity 降级逻辑
-// 当没有 gemini 账户但有 antigravity 账户时，应返回静态模型列表
 func TestGeminiV1BetaHandler_ListModelsAntigravityFallback(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -130,7 +125,6 @@ func TestGeminiV1BetaHandler_ListModelsAntigravityFallback(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// 模拟 GeminiV1BetaListModels 的逻辑 (lines 33-44 in gemini_v1beta_handler.go)
 			var behavior string
 
 			if tt.hasGeminiAccount {
@@ -146,7 +140,6 @@ func TestGeminiV1BetaHandler_ListModelsAntigravityFallback(t *testing.T) {
 	}
 }
 
-// TestGeminiV1BetaHandler_GetModelAntigravityFallback 验证 GetModel 的 antigravity 降级逻辑
 func TestGeminiV1BetaHandler_GetModelAntigravityFallback(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -176,7 +169,6 @@ func TestGeminiV1BetaHandler_GetModelAntigravityFallback(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// 模拟 GeminiV1BetaGetModel 的逻辑 (lines 77-87 in gemini_v1beta_handler.go)
 			var behavior string
 
 			if tt.hasGeminiAccount {

@@ -19,8 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// clientCancelUpstream 模拟上游尚未响应时客户端断开：Do 期间取消请求 context，
-// 并按 net/http 的形态返回包裹 context.Canceled 的 *url.Error。
 type clientCancelUpstream struct {
 	service.HTTPUpstream
 	cancel context.CancelFunc
@@ -65,7 +63,7 @@ func newGeminiClientCancelFixture(t *testing.T) *geminiClientCancelFixture {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	upstream := &clientCancelUpstream{cancel: cancel}
-	h.geminiCompatService = service.NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+	h.geminiCompatService = service.NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, &config.Config{}, nil)
 
 	apiKey := &service.APIKey{
 		ID: 9202, UserID: 9203, GroupID: &groupID, Group: group, Status: service.StatusActive,
@@ -74,7 +72,6 @@ func newGeminiClientCancelFixture(t *testing.T) *geminiClientCancelFixture {
 	return &geminiClientCancelFixture{handler: h, group: group, apiKey: apiKey, upstream: upstream, schedulerCache: schedulerCache, ctx: ctx}
 }
 
-// serve 经 ops 错误日志中间件执行请求，返回响应与 ops 队列中的条目数。
 func (f *geminiClientCancelFixture) serve(t *testing.T, route, path, body string, call func(*gin.Context)) (*httptest.ResponseRecorder, int64) {
 	t.Helper()
 	setupOpsErrorLogTestQueue(t, 4)
@@ -95,7 +92,6 @@ func (f *geminiClientCancelFixture) serve(t *testing.T, route, path, body string
 	return rec, OpsErrorLogQueueLength()
 }
 
-// 原生入口：上游响应前客户端断开，响应未提交，标记 499；纯客户端取消不落 ops 错误日志。
 func TestGeminiV1BetaModels_ClientCancelBeforeUpstreamResponseMarks499(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	f := newGeminiClientCancelFixture(t)
@@ -113,7 +109,6 @@ func TestGeminiV1BetaModels_ClientCancelBeforeUpstreamResponseMarks499(t *testin
 	require.Zero(t, opsQueued)
 }
 
-// Chat Completions 兼容入口（Gemini 分组）：同一场景标记 499，不再补写 502。
 func TestGatewayChatCompletions_GeminiClientCancelBeforeUpstreamResponseMarks499(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	f := newGeminiClientCancelFixture(t)

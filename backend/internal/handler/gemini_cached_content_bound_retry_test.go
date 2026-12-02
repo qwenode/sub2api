@@ -22,7 +22,6 @@ const (
 	boundRetryUpstream502 = `{"error":{"code":502,"message":"Upstream service temporarily unavailable","status":"UNAVAILABLE"}}`
 )
 
-// boundRetryUpstream 前 failures 次请求返回 failStatus（默认 429），之后返回成功的生成响应。
 type boundRetryUpstream struct {
 	service.HTTPUpstream
 	mu         sync.Mutex
@@ -55,7 +54,6 @@ func (u *boundRetryUpstream) requestBodies() []string {
 	return append([]string(nil), u.bodies...)
 }
 
-// newBoundRetryEnv 构造绑定在池模式上游网关账号 900 上的显式缓存，账号对 retryCodes 同账号重试 2 次。
 func newBoundRetryEnv(t *testing.T, upstream *boundRetryUpstream, retryCodes ...int) *cachedBillingEnv {
 	t.Helper()
 	env := newCachedBillingEnv(t, 500, 900)
@@ -72,7 +70,7 @@ func newBoundRetryEnv(t *testing.T, upstream *boundRetryUpstream, retryCodes ...
 	env.seed(time.Now().Add(time.Hour))
 
 	env.h.geminiCompatService = service.NewGeminiMessagesCompatService(&cachedBillingAccountRepo{accounts: env.accounts},
-		nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+		nil, nil, nil, nil, nil, upstream, nil, &config.Config{}, nil)
 	return env
 }
 
@@ -107,7 +105,6 @@ func TestGeminiV1BetaModels_BoundCacheRetryExhaustedPassesThroughUpstream429(t *
 	require.JSONEq(t, boundRetryUpstream429, rec.Body.String(), "重试用尽后原样回写上游网关的响应")
 }
 
-// 502 在池模式重试状态码内时同样同账号重试；用尽后原样回写，不按空响应临时封禁本账号。
 func TestGeminiV1BetaModels_BoundCacheRetryExhaustedOn502KeepsAccountSchedulable(t *testing.T) {
 	upstream := &boundRetryUpstream{failures: 10, failStatus: http.StatusBadGateway}
 	env := newBoundRetryEnv(t, upstream, 429, 502)

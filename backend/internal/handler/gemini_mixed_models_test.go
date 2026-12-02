@@ -34,7 +34,7 @@ func TestGeminiNativeModelsUsesAccountMappings(t *testing.T) {
 					Extra:       map[string]any{"mixed_scheduling": tt.mixed},
 					Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high", "claude-custom": "claude-sonnet-4-6"}}}},
 			}}}
-			h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil)}
+			h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
@@ -84,7 +84,6 @@ func TestAppendUpstreamGeminiModelsPreservesMetadata(t *testing.T) {
 	}
 }
 
-// Exercise the real handler's native-upstream branch, including scope fallback.
 type geminiMixedModelsUpstream struct {
 	service.HTTPUpstream
 	status int
@@ -112,7 +111,7 @@ func TestGeminiNativeModelsMergesNativeUpstream(t *testing.T) {
 				{ID: 2, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high"}}},
 			}}}}
 			upstream := &geminiMixedModelsUpstream{status: tt.status, body: tt.body}
-			h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})}
+			h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{}, nil)}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
@@ -159,7 +158,7 @@ func newGeminiDeclaredModelsFixture(t *testing.T, accounts []service.Account) *g
 	return &geminiDeclaredModelsFixture{
 		t:        t,
 		groupID:  groupID,
-		handler:  &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})},
+		handler:  &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{}, nil)},
 		upstream: upstream,
 	}
 }
@@ -194,7 +193,6 @@ func (f *geminiDeclaredModelsFixture) get(model string) *httptest.ResponseRecord
 	return rec
 }
 
-// 分组内 Gemini 账号都声明了 model_mapping 时，列表与详情都按声明的模型应答，不透传选中账号的上游列表。
 func TestGeminiNativeModelsUsesDeclaredMappings(t *testing.T) {
 	f := newGeminiDeclaredModelsFixture(t, []service.Account{
 		{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Priority: 10, Credentials: map[string]any{"api_key": "a", "model_mapping": map[string]any{"gemini-4-argon": "gemini-4-argon"}}},
@@ -206,7 +204,6 @@ func TestGeminiNativeModelsUsesDeclaredMappings(t *testing.T) {
 	require.Subset(t, names, []string{"models/gemini-2.5-flash", "models/gemini-3.1-pro-preview", "models/gemini-3.8-*", "models/gemini-4-argon", "models/gemini-synced-custom"})
 	require.NotContains(t, names, "models/gemini-4-argon-high")
 
-	// 白名单与 /v1/models 同口径：通配符映射键展开为白名单中的具体模型。
 	require.Equal(t, []string{"models/gemini-2.5-flash", "models/gemini-3.8-flash", "models/gemini-synced-custom"},
 		f.list(service.GroupModelAllowlist{Enabled: true, Models: []string{"gemini-2.5-flash", "gemini-3.8-flash", "gemini-synced-custom"}}))
 
@@ -228,7 +225,6 @@ func TestGeminiNativeModelsUsesDeclaredMappings(t *testing.T) {
 	require.Zero(t, f.upstream.calls)
 }
 
-// 分组内有 Gemini 账号未配置映射（接受任意模型）时，模型接口仍由选中账号的上游应答。
 func TestGeminiNativeModelsUnmappedAccountKeepsUpstream(t *testing.T) {
 	f := newGeminiDeclaredModelsFixture(t, []service.Account{
 		{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Priority: 10, Credentials: map[string]any{"api_key": "a", "model_mapping": map[string]any{"gemini-4-argon": "gemini-4-argon"}}},
