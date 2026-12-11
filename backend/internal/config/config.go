@@ -1754,6 +1754,8 @@ func setDefaults() {
 		"api.minimaxi.com",
 		"api.minimax.io",
 		"opencode.ai",
+		"ollama.com",
+		"www.ollama.com",
 		"generativelanguage.googleapis.com",
 		"cloudcode-pa.googleapis.com",
 		"*.openai.azure.com",
