@@ -50,7 +50,10 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 	if requestedModel == "" {
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
-	if strings.TrimSpace(platform) == "" {
+	poolActive := GenericCompositePoolActive(ctx)
+	if !poolActive && strings.TrimSpace(platform) == "" {
+		// Without a platform we cannot scope the lookup; bail out to the
+		// 503 branch rather than make an unscoped scan.
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
@@ -58,10 +61,21 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
-	useMixed := platform == PlatformAnthropic || platform == PlatformGemini
-	platforms := []string{platform}
-	if useMixed {
-		platforms = append(platforms, PlatformAntigravity)
+	useMixed := false
+	var platforms []string
+	cachePlatform := platform
+	if poolActive {
+		platforms = activeCompositePoolPlatformsForDiagnosis(ctx)
+		if len(platforms) == 0 {
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+		}
+		cachePlatform = "pool:" + strings.Join(platforms, ",")
+	} else {
+		useMixed = platform == PlatformAnthropic || platform == PlatformGemini
+		platforms = []string{platform}
+		if useMixed {
+			platforms = append(platforms, PlatformAntigravity)
+		}
 	}
 
 	queryGroupID := groupID
@@ -73,7 +87,7 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 	}
 
 	key := modelAvailabilityDiagnosisCacheKey{
-		platform:   platform,
+		platform:   cachePlatform,
 		model:      requestedModel,
 		noGroup:    queryGroupID == nil,
 		grouped:    includeGrouped,
@@ -102,8 +116,17 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 			if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
 				continue
 			}
+			if poolActive && !genericCompositePoolAccountServable(&accounts[i]) {
+				continue
+			}
 			diag.HasAccountsInPool = true
-			if s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel) {
+			supported := false
+			if poolActive {
+				supported = s.gatewaySchedulingModelSupported(ctx, &accounts[i], requestedModel)
+			} else {
+				supported = s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel)
+			}
+			if supported {
 				diag.HasModelSupport = true
 				if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
 					if earliestRecovery == 0 || remaining < earliestRecovery {
