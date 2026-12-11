@@ -1022,9 +1022,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", retryLimit),
+								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
+								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 							}, failoverErr)
 							reqLog.Warn("openai.pool_mode_same_account_retry", retryFields...)
 							select {
@@ -1638,9 +1639,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", retryLimit),
+								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
+								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 							}, failoverErr)
 							reqLog.Warn("openai_messages.pool_mode_same_account_retry", retryFields...)
 							select {
