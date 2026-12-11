@@ -14,11 +14,10 @@ import (
 )
 
 type OpsHandler struct {
-	opsService *service.OpsService
+	opsService  *service.OpsService
+	diagnostics *service.SchedulingDiagnosticsService
 }
 
-// GetErrorLogByID returns ops error log detail.
-// GET /api/v1/admin/ops/errors/:id
 func (h *OpsHandler) GetErrorLogByID(c *gin.Context) {
 	if h.opsService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
@@ -72,15 +71,17 @@ func NewOpsHandler(opsService *service.OpsService) *OpsHandler {
 	return &OpsHandler{opsService: opsService}
 }
 
-// GetErrorLogs lists ops error logs.
-// applyOpsErrorSortParams reads sort_by/sort_order query params into the filter.
-// Column whitelist and order normalization live in the repository; unknown
-// values degrade to the default (created_at DESC), mirroring the usage list.
+func (h *OpsHandler) SetSchedulingDiagnosticsService(svc *service.SchedulingDiagnosticsService) {
+	if h == nil {
+		return
+	}
+	h.diagnostics = svc
+}
+
 func applyOpsErrorSortParams(c *gin.Context, filter *service.OpsErrorLogFilter) {
 	filter.SetSort(c.Query("sort_by"), c.Query("sort_order"))
 }
 
-// GET /api/v1/admin/ops/errors
 func (h *OpsHandler) GetErrorLogs(c *gin.Context) {
 	if h.opsService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
@@ -92,7 +93,6 @@ func (h *OpsHandler) GetErrorLogs(c *gin.Context) {
 	}
 
 	page, pageSize := response.ParsePagination(c)
-	// Ops list can be larger than standard admin tables.
 	if pageSize > 500 {
 		pageSize = 500
 	}
@@ -117,17 +117,8 @@ func (h *OpsHandler) GetErrorLogs(c *gin.Context) {
 	filter.Source = strings.TrimSpace(c.Query("error_source"))
 	filter.Query = strings.TrimSpace(c.Query("q"))
 	filter.UserQuery = strings.TrimSpace(c.Query("user_query"))
-	// Model 过滤：admin 走精确匹配（ModelFuzzy 默认 false，保持管理端语义）。
-	// buildOpsErrorLogsWhere 以 COALESCE(requested_model, model) 比对。
 	filter.Model = strings.TrimSpace(c.Query("model"))
 
-	// 请求错误语义:client-visible status>=400 守卫恒生效（未设
-	// IncludeRecoveredUpstream 时 phase=upstream 不再绕过守卫），故
-	// phase=upstream 作为普通过滤条件保留——此前这里清空该值，导致
-	// 错误类型下拉选「上游」等于不过滤。
-
-	// 分类(用户侧粗分类码)→ phase/type ANY 条件,与用户端 /usage/errors 同一映射;
-	// 未知分类返回空切片 = 不过滤。与 phase 参数可同时设置(AND 语义)。
 	if cat := strings.TrimSpace(c.Query("category")); cat != "" {
 		phases, types := service.CategoryToFilter(cat)
 		filter.ErrorPhasesAny = phases
@@ -211,8 +202,6 @@ func (h *OpsHandler) GetErrorLogs(c *gin.Context) {
 	response.Paginated(c, result.Errors, int64(result.Total), result.Page, result.PageSize)
 }
 
-// ListRequestErrors lists client-visible request errors.
-// GET /api/v1/admin/ops/request-errors
 func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 	if h.opsService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
@@ -246,17 +235,8 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 	filter.Source = strings.TrimSpace(c.Query("error_source"))
 	filter.Query = strings.TrimSpace(c.Query("q"))
 	filter.UserQuery = strings.TrimSpace(c.Query("user_query"))
-	// Model 过滤：admin 走精确匹配（ModelFuzzy 默认 false，保持管理端语义）。
-	// buildOpsErrorLogsWhere 以 COALESCE(requested_model, model) 比对。
 	filter.Model = strings.TrimSpace(c.Query("model"))
 
-	// 请求错误语义:client-visible status>=400 守卫恒生效（未设
-	// IncludeRecoveredUpstream 时 phase=upstream 不再绕过守卫），故
-	// phase=upstream 作为普通过滤条件保留——此前这里清空该值，导致
-	// 错误类型下拉选「上游」等于不过滤。
-
-	// 分类(用户侧粗分类码)→ phase/type ANY 条件,与用户端 /usage/errors 同一映射;
-	// 未知分类返回空切片 = 不过滤。与 phase 参数可同时设置(AND 语义)。
 	if cat := strings.TrimSpace(c.Query("category")); cat != "" {
 		phases, types := service.CategoryToFilter(cat)
 		filter.ErrorPhasesAny = phases
@@ -324,15 +304,10 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 	response.Paginated(c, result.Errors, int64(result.Total), result.Page, result.PageSize)
 }
 
-// GetRequestError returns request error detail.
-// GET /api/v1/admin/ops/request-errors/:id
 func (h *OpsHandler) GetRequestError(c *gin.Context) {
-	// same storage; just proxy to existing detail
 	h.GetErrorLogByID(c)
 }
 
-// ListRequestErrorUpstreamErrors lists upstream error logs correlated to a request error.
-// GET /api/v1/admin/ops/request-errors/:id/upstream-errors
 func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 	if h.opsService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
@@ -350,14 +325,12 @@ func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 		return
 	}
 
-	// Load request error to get correlation keys.
 	detail, err := h.opsService.GetErrorLogByID(c.Request.Context(), id)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	// Correlate by request_id/client_request_id.
 	requestID := strings.TrimSpace(detail.RequestID)
 	clientRequestID := strings.TrimSpace(detail.ClientRequestID)
 	if requestID == "" && clientRequestID == "" {
@@ -370,8 +343,6 @@ func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 		pageSize = 500
 	}
 
-	// Keep correlation window wide enough so linked upstream errors
-	// are discoverable even when UI defaults to 1h elsewhere.
 	startTime, endTime, err := parseOpsTimeRange(c, "30d")
 	if err != nil {
 		response.BadRequest(c, err.Error())
@@ -387,7 +358,6 @@ func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 	}
 	filter.View = "all"
 	filter.ErrorPhasesAny = []string{"upstream", "account_auth"}
-	// Provider-health list includes recovered inference and credential rows.
 	filter.IncludeRecoveredUpstream = true
 	filter.Owner = "provider"
 	filter.Source = strings.TrimSpace(c.Query("error_source"))
@@ -397,7 +367,6 @@ func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 		filter.Platform = platform
 	}
 
-	// Prefer exact match on request_id; if missing, fall back to client_request_id.
 	if requestID != "" {
 		filter.RequestID = requestID
 	} else {
@@ -412,7 +381,6 @@ func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 		return
 	}
 
-	// If client asks for details, expand each upstream error log to include upstream response fields.
 	includeDetail := strings.TrimSpace(c.Query("include_detail"))
 	if includeDetail == "1" || strings.EqualFold(includeDetail, "true") || strings.EqualFold(includeDetail, "yes") {
 		details := make([]*service.OpsErrorLogDetail, 0, len(result.Errors))
@@ -433,14 +401,10 @@ func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 	response.Paginated(c, result.Errors, int64(result.Total), result.Page, result.PageSize)
 }
 
-// ResolveRequestError toggles resolved status.
-// PUT /api/v1/admin/ops/request-errors/:id/resolve
 func (h *OpsHandler) ResolveRequestError(c *gin.Context) {
 	h.UpdateErrorResolution(c)
 }
 
-// ListUpstreamErrors lists independent upstream errors.
-// GET /api/v1/admin/ops/upstream-errors
 func (h *OpsHandler) ListUpstreamErrors(c *gin.Context) {
 	if h.opsService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
@@ -471,7 +435,6 @@ func (h *OpsHandler) ListUpstreamErrors(c *gin.Context) {
 
 	filter.View = parseOpsViewParam(c)
 	filter.ErrorPhasesAny = []string{"upstream", "account_auth"}
-	// Provider-health list includes recovered inference and credential rows.
 	filter.IncludeRecoveredUpstream = true
 	filter.Owner = "provider"
 	filter.Source = strings.TrimSpace(c.Query("error_source"))
@@ -538,22 +501,14 @@ func (h *OpsHandler) ListUpstreamErrors(c *gin.Context) {
 	response.Paginated(c, result.Errors, int64(result.Total), result.Page, result.PageSize)
 }
 
-// GetUpstreamError returns upstream error detail.
-// GET /api/v1/admin/ops/upstream-errors/:id
 func (h *OpsHandler) GetUpstreamError(c *gin.Context) {
 	h.GetErrorLogByID(c)
 }
 
-// ResolveUpstreamError toggles resolved status.
-// PUT /api/v1/admin/ops/upstream-errors/:id/resolve
 func (h *OpsHandler) ResolveUpstreamError(c *gin.Context) {
 	h.UpdateErrorResolution(c)
 }
 
-// ==================== Existing endpoints ====================
-
-// ListRequestDetails returns a request-level list (success + error) for drill-down.
-// GET /api/v1/admin/ops/requests
 func (h *OpsHandler) ListRequestDetails(c *gin.Context) {
 	if h.opsService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
@@ -641,7 +596,6 @@ func (h *OpsHandler) ListRequestDetails(c *gin.Context) {
 
 	out, err := h.opsService.ListRequestDetails(c.Request.Context(), filter)
 	if err != nil {
-		// Invalid sort/kind/platform etc should be a bad request; keep it simple.
 		if strings.Contains(strings.ToLower(err.Error()), "invalid") {
 			response.BadRequest(c, err.Error())
 			return
@@ -657,8 +611,6 @@ type opsResolveRequest struct {
 	Resolved bool `json:"resolved"`
 }
 
-// UpdateErrorResolution allows manual resolve/unresolve.
-// PUT /api/v1/admin/ops/errors/:id/resolve
 func (h *OpsHandler) UpdateErrorResolution(c *gin.Context) {
 	if h.opsService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
@@ -718,7 +670,6 @@ func parseOpsTimeRange(c *gin.Context, defaultRange string) (time.Time, time.Tim
 		return time.Time{}, time.Time{}, err
 	}
 
-	// start/end explicitly provided (even partially)
 	if startStr != "" || endStr != "" {
 		if end.IsZero() {
 			end = time.Now()
@@ -736,7 +687,6 @@ func parseOpsTimeRange(c *gin.Context, defaultRange string) (time.Time, time.Tim
 		return start, end, nil
 	}
 
-	// time_range fallback
 	tr := strings.TrimSpace(c.Query("time_range"))
 	if tr == "" {
 		tr = defaultRange

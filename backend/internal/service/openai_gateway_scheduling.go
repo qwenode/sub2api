@@ -992,8 +992,11 @@ func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Contex
 	return s.selectAccountWithLoadAwareness(ctx, groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, "", true)
 }
 
-func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool) (*AccountSelectionResult, error) {
+func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool) (result *AccountSelectionResult, err error) {
 	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID)
+	var trace *schedulingTraceBuilder
+	ctx, trace = startSchedulingTrace(ctx, platform, groupID)
+	defer func() { finishSchedulingTrace(trace, OpenAIAccountScheduleDecision{}, result, err) }()
 	return selectSimpleGroupResult(ctx, s.accountRepo, excludedIDs, func(poolCtx context.Context, excluded map[int64]struct{}) (*AccountSelectionResult, error) {
 		return s.selectAccountWithLoadAwarenessInGroupPool(poolCtx, groupID, platform, sessionHash, requestedModel, excluded, requireCompact, requiredCapability, useUpstreamTokenCost)
 	}, func(poolCtx context.Context, selection *AccountSelectionResult) bool {
@@ -1136,29 +1139,36 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwarenessInGroupPool(ctx con
 	baseCandidateCount := 0
 	filterStats := openAISelectionFilterStats{pool: len(accounts)}
 	candidates := make([]*Account, 0, len(accounts))
+	trace := schedulingTraceBuilderFromCtx(ctx)
 	for i := range accounts {
 		acc := &accounts[i]
 		if isExcluded(acc.ID) {
 			filterStats.exclude("excluded")
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonExcluded)
 			continue
 		}
 
 		if reason := openAICompatibleAccountEligibilityFailureReason(ctx, acc, platform, requestedModel, false, requiredCapability); reason != "" {
 			filterStats.exclude(reason)
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", reason)
 			continue
 		}
 		if !parentHealthyForShadow(acc, parentLookupL2) {
 			filterStats.exclude("shadow_parent_unhealthy")
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonShadowParentUnhealthy)
 			continue
 		}
 		if s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel) {
 			filterStats.exclude("runtime_blocked")
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonRuntimeBlocked)
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact) {
 			filterStats.exclude("channel_upstream_restricted")
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonChannelUpstreamRestricted)
 			continue
 		}
+		recordSchedulingTraceCandidateOn(trace, acc.ID, "eligible", "")
 		baseCandidateCount++
 		candidates = append(candidates, acc)
 	}

@@ -314,6 +314,48 @@ func (c *schedulerCache) GetSnapshotValues(ctx context.Context, bucket service.S
 	return accounts, true, nil
 }
 
+func (c *schedulerCache) InspectSnapshot(ctx context.Context, bucket service.SchedulerBucket) (service.SchedulingSnapshotHealth, error) {
+	tagKeys := schedulerSnapshotTagKeys(bucket)
+	tags, err := c.rdb.MGet(ctx, tagKeys...).Result()
+	if err != nil {
+		return service.SchedulingSnapshotHealth{}, err
+	}
+	if len(tags) != len(tagKeys) {
+		return service.SchedulingSnapshotHealth{}, fmt.Errorf("unexpected scheduler snapshot tag count: got %d, want %d", len(tags), len(tagKeys))
+	}
+	readyVal, err := schedulerCacheOptionalString(tags[0])
+	if err != nil {
+		return service.SchedulingSnapshotHealth{}, err
+	}
+	activeVal, err := schedulerCacheOptionalString(tags[1])
+	if err != nil {
+		return service.SchedulingSnapshotHealth{}, err
+	}
+	return service.SchedulingSnapshotHealth{
+		Ready:    readyVal == "1",
+		Active:   activeVal != "",
+		Revision: activeVal,
+	}, nil
+}
+
+func (c *schedulerCache) SnapshotContainsAccount(ctx context.Context, bucket service.SchedulerBucket, accountID int64) (bool, error) {
+	health, err := c.InspectSnapshot(ctx, bucket)
+	if err != nil {
+		return false, err
+	}
+	if !health.Ready || health.Revision == "" {
+		return false, nil
+	}
+	_, err = c.rdb.ZScore(ctx, schedulerSnapshotKey(bucket, health.Revision), strconv.FormatInt(accountID, 10)).Result()
+	if err == redis.Nil {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *schedulerCache) snapshotEntry(ctx context.Context, bucket service.SchedulerBucket) (*schedulerSnapshotEntry, error) {
 	bucketKey := bucket.String()
 	tagKeys := schedulerSnapshotTagKeys(bucket)
@@ -1117,7 +1159,6 @@ func decodeCachedAccountPayload(payload string) (*service.Account, error) {
 	return &account, nil
 }
 
-// schedulerAccountCacheWrite 是一个已编码、待写入的账号载荷。
 type schedulerAccountCacheWrite struct {
 	keyID       string
 	platform    string
@@ -1125,7 +1166,6 @@ type schedulerAccountCacheWrite struct {
 	metaPayload []byte
 }
 
-// schedulerCachedAccountPayload 是写前从 Redis 读回的旧载荷；present 为 false 表示键不存在。
 type schedulerCachedAccountPayload struct {
 	full        string
 	fullPresent bool
@@ -1133,25 +1173,12 @@ type schedulerCachedAccountPayload struct {
 	metaPresent bool
 }
 
-// schedulerAccountCacheChange 描述一个账号相对 Redis 中旧载荷的变化。
-// platformChanged 仅在读到旧精简记录且平台不一致时为 true，用于保留旧平台 bucket 的失效语义。
 type schedulerAccountCacheChange struct {
 	fullChanged     bool
 	metaChanged     bool
 	platformChanged bool
 }
 
-// writeAccountIDs 分块写入整账号与精简记录，返回成功编码并写入的有序账号 ID。
-// 写入前按块读回旧载荷（完整记录与精简记录同批 MGET），只写入发生变化的账号：
-// 调度刷新反复写入相同内容时不再产生整键 SET，避免 AOF/复制放大。
-// 未变化的账号仍返回其 ID，调用方需要的成员列表不因此改变。
-// 所涉平台的修订号追加在最后一个有写入的块末尾，与最后一批精简记录同一次往返发出，
-// 且排在全部精简记录写入之后；全部未变化时不写修订号，读侧进程内缓存继续复用。
-// 读取失败时降级为原全量写（fail-open），此时用 SET ... GET 取回旧值：
-// 旧值的平台与新平台不同时，旧平台 bucket 中可能仍缓存着该账号，全部写入完成后另行写入全局修订号。
-// 该检测尽力而为（客户端在 pipeline 内部重试时取回的可能已是本次写入的值），
-// 漏检由进程内快照缓存的直接复用时长与宽限期兜底。
-// 任一块执行出错时，此前已执行的块与出错的块都可能已有精简记录生效，返回时启动后台写入全局修订号。
 func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service.Account) ([]int64, error) {
 	if len(accounts) == 0 {
 		return nil, nil
@@ -1248,7 +1275,6 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			execFailed = true
 			return nil, err
 		}
-		// SET ... GET 在键原本不存在时返回 redis.Nil，不算失败；其余命令的错误逐条检查。
 		for _, cmd := range cmds {
 			if cmdErr := cmd.Err(); cmdErr != nil && !errors.Is(cmdErr, redis.Nil) {
 				execFailed = true
@@ -1267,8 +1293,6 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 	return accountIDs, nil
 }
 
-// planSchedulerAccountWrites 按块读回旧载荷并标记需要写入的账号，返回最后一个有写入的块序号。
-// 读取失败时把剩余块标记为全量写（unconditional），由调用方沿用原写入与平台变化检测路径。
 func (c *schedulerCache) planSchedulerAccountWrites(ctx context.Context, writes []schedulerAccountCacheWrite, chunkSize int) ([]schedulerAccountCacheChange, bool, int) {
 	changes := make([]schedulerAccountCacheChange, len(writes))
 	unconditional := false
@@ -1280,7 +1304,6 @@ func (c *schedulerCache) planSchedulerAccountWrites(ctx context.Context, writes 
 		if !unconditional {
 			cached, err := c.readSchedulerAccountPayloads(ctx, chunk)
 			if err != nil {
-				// 读失败时不能跳过任何账号，否则缓存可能停留在旧值；降级为原全量写。
 				slog.Warn("scheduler cache falls back to unconditional account writes", "error", err)
 				unconditional = true
 			} else {
@@ -1310,7 +1333,6 @@ func (c *schedulerCache) planSchedulerAccountWrites(ctx context.Context, writes 
 	return changes, unconditional, lastWriteChunk
 }
 
-// readSchedulerAccountPayloads 读回一批账号的完整与精简记录旧值，键顺序与 writes 一致。
 func (c *schedulerCache) readSchedulerAccountPayloads(ctx context.Context, writes []schedulerAccountCacheWrite) ([]schedulerCachedAccountPayload, error) {
 	keys := make([]string, 0, len(writes)*2)
 	for _, write := range writes {
@@ -1345,8 +1367,6 @@ func (c *schedulerCache) readSchedulerAccountPayloads(ctx context.Context, write
 	return cached, nil
 }
 
-// schedulerMetaPlatformChanged 判断 SET ... GET 取回的旧精简记录是否属于另一个平台；
-// 旧值不是合法 JSON 或缺少字符串类型的顶层 Platform 时按已变化处理。
 func schedulerMetaPlatformChanged(previous *redis.StatusCmd, platform string) bool {
 	raw, err := previous.Result()
 	if err != nil {
@@ -1355,7 +1375,6 @@ func schedulerMetaPlatformChanged(previous *redis.StatusCmd, platform string) bo
 	return schedulerMetaPlatformChangedValue(raw, platform)
 }
 
-// schedulerMetaPlatformChangedValue 是 schedulerMetaPlatformChanged 的载荷版本，供写前读取的旧精简记录复用。
 func schedulerMetaPlatformChangedValue(raw string, platform string) bool {
 	if !gjson.Valid(raw) {
 		return true
@@ -1473,8 +1492,6 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		Credentials:             filterSchedulerCredentials(account.Credentials),
 		Extra:                   filterSchedulerExtra(account.Extra),
 	}
-	// Media admission runs on this projection before full-account hydration.
-	// Preserve the live JWT tier precedence without copying tokens to metadata.
 	if account.IsGrokOAuth() {
 		tier := xai.SubscriptionTierFromJWT(account.GetCredential("access_token"))
 		if tier == "" {

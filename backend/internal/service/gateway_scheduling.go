@@ -97,8 +97,11 @@ func (s *GatewayService) selectAccountForModelInGroupPool(ctx context.Context, g
 	return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, account)
 }
 
-func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (result *AccountSelectionResult, err error) {
 	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, s.settingService, groupID)
+	var trace *schedulingTraceBuilder
+	ctx, trace = startSchedulingTrace(ctx, "", groupID)
+	defer func() { finishSchedulingTrace(trace, OpenAIAccountScheduleDecision{}, result, err) }()
 	return selectSimpleGroupResult(ctx, s.accountRepo, excludedIDs, func(poolCtx context.Context, excluded map[int64]struct{}) (*AccountSelectionResult, error) {
 		return s.selectAccountWithLoadAwarenessInGroupPool(poolCtx, groupID, sessionHash, requestedModel, excluded, metadataUserID, sub2apiUserID)
 	}, func(poolCtx context.Context, selection *AccountSelectionResult) bool {
@@ -624,39 +627,51 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroupPool(ctx context.C
 	)
 	candidates := make([]*Account, 0, len(accounts))
 	channelRestrictedCount := 0
+	trace := schedulingTraceBuilderFromCtx(ctx)
 	for i := range accounts {
 		acc := &accounts[i]
 		if isExcluded(acc.ID) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonExcluded)
 			continue
 		}
 		if !s.isAccountSchedulableForSelection(acc) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonNotSchedulable)
 			continue
 		}
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonProfitControlVeto)
 			continue
 		}
 		if !s.isAccountAllowedForPlatform(acc, platform, useMixed) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonPlatformMismatch)
 			continue
 		}
 		if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonModelNotSupported)
 			continue
 		}
 		if isChannelRestricted(acc) {
 			channelRestrictedCount++
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonChannelUpstreamRestricted)
 			continue
 		}
 		if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonModelScopeMismatch)
 			continue
 		}
 		if !s.isAccountSchedulableForQuota(acc) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonNotSchedulable)
 			continue
 		}
 		if !s.isAccountSchedulableForWindowCost(ctx, acc, false) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonWindowCostBlocked)
 			continue
 		}
 		if !s.isAccountSchedulableForRPM(ctx, acc, false) {
+			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", SchedulingReasonRPMBlocked)
 			continue
 		}
+		recordSchedulingTraceCandidateOn(trace, acc.ID, "eligible", "")
 		candidates = append(candidates, acc)
 	}
 

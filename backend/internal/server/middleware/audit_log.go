@@ -12,28 +12,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// AuditLogMiddleware 管理面操作审计中间件类型（用于 wire 注入区分）。
 type AuditLogMiddleware gin.HandlerFunc
 
-// 审计相关 gin context 覆写键：handler / 认证中间件可通过这些键补充审计信息。
 const (
 	auditCtxKeyAction     = "audit_action"
 	auditCtxKeyActorID    = "audit_actor_id"
 	auditCtxKeyActorEmail = "audit_actor_email"
 	auditCtxKeySkip       = "audit_skip"
 	auditCtxKeyExtra      = "audit_extra"
-	// ContextKeyAuthEmail 认证中间件写入的用户邮箱（审计用）。
-	ContextKeyAuthEmail = "auth_email"
-	// ContextKeySessionID 认证中间件写入的会话 ID（refresh token family）。
-	ContextKeySessionID = "session_id"
+	ContextKeyAuthEmail   = "auth_email"
+	ContextKeySessionID   = "session_id"
 )
 
-// SetAuditAction 允许 handler / 中间件为当前请求指定审计动作名（覆盖自动推导）。
 func SetAuditAction(c *gin.Context, action string) {
 	c.Set(auditCtxKeyAction, action)
 }
 
-// SetAuditActor 允许 handler 在认证上下文缺失时（如登录接口）补充操作者身份。
 func SetAuditActor(c *gin.Context, userID int64, email string) {
 	if userID > 0 {
 		c.Set(auditCtxKeyActorID, userID)
@@ -43,14 +37,10 @@ func SetAuditActor(c *gin.Context, userID int64, email string) {
 	}
 }
 
-// SkipAudit 跳过当前请求的审计记录。
 func SkipAudit(c *gin.Context) {
 	c.Set(auditCtxKeySkip, true)
 }
 
-// auditExtraAllowedKeys is deliberately narrow: handlers may only attach
-// scalar, non-secret operation summaries. Request bodies and arbitrary maps
-// are never accepted through this channel.
 var auditExtraAllowedKeys = map[string]struct{}{
 	"admin_key_id": {}, "full_access": {}, "full_access_before": {},
 	"mcp_grant_id": {}, "mcp_tool": {},
@@ -62,8 +52,6 @@ var auditExtraAllowedKeys = map[string]struct{}{
 	"matched_count": {}, "snapshot_max_id": {}, "filter_hash": {}, "confirm": {},
 }
 
-// SetAuditExtra adds allowlisted, scalar details to the current audit entry.
-// It is safe to call more than once; later values replace earlier ones.
 func SetAuditExtra(c *gin.Context, fields map[string]any) {
 	if c == nil || len(fields) == 0 {
 		return
@@ -109,20 +97,22 @@ func truncateAuditExtraString(value string, limit int) string {
 	return string(runes[:limit])
 }
 
-// auditSensitiveReads 需要审计的敏感 GET 读取（method+FullPath → 动作名）。
 var auditSensitiveReads = map[string]string{
-	"GET /api/v1/admin/accounts/data":             "admin.accounts.export",
-	"GET /api/v1/admin/proxies/data":              "admin.proxies.export",
-	"GET /api/v1/admin/redeem-codes/export":       "admin.redeem_codes.export",
-	"GET /api/v1/admin/backups/:id/download-url":  "admin.backups.download",
-	"GET /api/v1/admin/settings/admin-api-key":    "admin.admin_api_key.read",
-	"GET /api/v1/admin/users/:id/api-keys":        "admin.users.api_keys.read",
-	"GET /api/v1/admin/groups/:id/api-keys":       "admin.groups.api_keys.read",
-	"GET /api/v1/admin/backups/s3-config":         "admin.backups.s3_config.read",
-	"GET /api/v1/admin/data-management/s3/config": "admin.data_management.s3_config.read",
+	"GET /api/v1/admin/accounts/data":                                   "admin.accounts.export",
+	"GET /api/v1/admin/proxies/data":                                    "admin.proxies.export",
+	"GET /api/v1/admin/redeem-codes/export":                             "admin.redeem_codes.export",
+	"GET /api/v1/admin/backups/:id/download-url":                        "admin.backups.download",
+	"GET /api/v1/admin/settings/admin-api-key":                          "admin.admin_api_key.read",
+	"GET /api/v1/admin/users/:id/api-keys":                              "admin.users.api_keys.read",
+	"GET /api/v1/admin/groups/:id/api-keys":                             "admin.groups.api_keys.read",
+	"GET /api/v1/admin/backups/s3-config":                               "admin.backups.s3_config.read",
+	"GET /api/v1/admin/data-management/s3/config":                       "admin.data_management.s3_config.read",
+	"GET /api/v1/admin/ops/scheduling/diagnostics/accounts/:id":         "admin.ops.scheduling.diagnostics.account",
+	"GET /api/v1/admin/ops/scheduling/diagnostics/groups/:id":           "admin.ops.scheduling.diagnostics.group",
+	"GET /api/v1/admin/ops/scheduling/diagnostics/metrics":              "admin.ops.scheduling.diagnostics.metrics",
+	"GET /api/v1/admin/ops/scheduling/diagnostics/requests/:request_id": "admin.ops.scheduling.diagnostics.request",
 }
 
-// auditActionOverrides 变更类请求的动作名精确映射（未命中时自动推导）。
 var auditActionOverrides = map[string]string{
 	"POST /api/v1/auth/login":                                 service.AuditActionLogin,
 	"POST /api/v1/auth/login/2fa":                             service.AuditActionLogin2FA,
@@ -146,8 +136,6 @@ var auditActionOverrides = map[string]string{
 	"POST /api/v1/admin/prompt-audit/events/delete-by-filter": "admin.prompt_audit.events.filter_delete",
 }
 
-// auditBodyOmittedRoutes 请求体几乎整体由凭证构成的路由（如整块粘贴 auth JSON 的导入接口）。
-// 这类 body 的凭证内嵌在普通字符串值里，键级脱敏无法覆盖，整体不入库。
 var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/auth/passkey/login/finish":                    {},
 	"POST /api/v1/user/passkeys/register/finish":                {},
@@ -161,10 +149,6 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":   {},
 }
 
-// NewAuditLogMiddleware 创建审计中间件。
-// 记录范围：变更类请求（POST/PUT/PATCH/DELETE）+ 白名单内的敏感 GET 读取 + MCP OAuth 的全部读取。
-// 挂载位置：admin / user / admin-payment 组挂在各自认证中间件之后（只审计已认证请求，
-// 未过认证的 401/403 不入库）；auth 组（登录/注册/刷新）无前置认证，天然记录失败尝试。
 func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddleware {
 	return AuditLogMiddleware(func(c *gin.Context) {
 		routeKey := c.Request.Method + " " + c.FullPath()
@@ -182,8 +166,6 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 				record = true
 				action = v
 			} else if c.GetString("auth_method") == service.AuditAuthMethodMCPOAuth {
-				// Machine credentials can read user data in bulk; every MCP tool
-				// call is attributable to its grant via audit extra fields.
 				record = true
 			}
 		}
@@ -192,9 +174,6 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 			return
 		}
 
-		// 捕获请求体（读出后回填，避免影响后续 ShouldBindJSON）。
-		// 只读取脱敏解析上限内的字节，超出部分与已读部分拼接回填，
-		// 避免大体积导入请求被完整复制进内存两次。
 		var bodyRedacted string
 		if _, omit := auditBodyOmittedRoutes[routeKey]; omit {
 			bodyRedacted = "<credential-bearing body omitted>"
@@ -218,7 +197,6 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 		}
 
 		status := c.Writer.Status()
-		// token 刷新成功属于高频常规操作，只记录失败（潜在攻击信号）。
 		if routeKey == "POST /api/v1/auth/refresh" && status < 400 {
 			return
 		}
@@ -249,7 +227,6 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 			entry.RequestID = requestID
 		}
 
-		// 操作者身份：优先取认证中间件写入的上下文，其次取 handler 覆写（登录等场景）。
 		if subject, ok := GetAuthSubjectFromContext(c); ok && subject.UserID > 0 {
 			uid := subject.UserID
 			entry.ActorUserID = &uid
@@ -273,7 +250,6 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 			}
 		}
 
-		// 请求头凭证掩码（仅保留首尾）。
 		entry.CredentialMasked = MaskedRequestCredential(c)
 
 		extra := map[string]any{}
@@ -302,8 +278,6 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 	})
 }
 
-// restoredBody 把审计中间件按上限读出的前缀与未读完的原始 body 拼接回填，
-// 保证 handler 读到完整请求体；Close 委托给原始 body。
 type restoredBody struct {
 	io.Reader
 	closer io.Closer
@@ -311,7 +285,6 @@ type restoredBody struct {
 
 func (b *restoredBody) Close() error { return b.closer.Close() }
 
-// MaskedRequestCredential 提取请求头中的凭证并做首尾掩码。
 func MaskedRequestCredential(c *gin.Context) string {
 	if apiKey := strings.TrimSpace(c.GetHeader("x-api-key")); apiKey != "" {
 		return "x-api-key " + service.MaskAuditCredential(apiKey)
@@ -327,8 +300,6 @@ func MaskedRequestCredential(c *gin.Context) string {
 	return service.MaskAuditCredential(authHeader)
 }
 
-// deriveAuditAction 由 method + 路由模板自动推导动作名，
-// 例：PUT /api/v1/admin/accounts/:id → admin.accounts.update
 func deriveAuditAction(method, fullPath string) string {
 	path := strings.TrimPrefix(fullPath, "/api/v1/")
 	path = strings.Trim(path, "/")

@@ -209,6 +209,67 @@ func (s *SchedulerSnapshotService) Stop() {
 	s.wg.Wait()
 }
 
+type schedulingSnapshotInspector interface {
+	InspectSnapshot(ctx context.Context, bucket SchedulerBucket) (SchedulingSnapshotHealth, error)
+	SnapshotContainsAccount(ctx context.Context, bucket SchedulerBucket, accountID int64) (bool, error)
+}
+
+func (s *SchedulerSnapshotService) InspectSnapshot(ctx context.Context, groupID *int64, platform string) (SchedulingSnapshotHealth, error) {
+	if s == nil {
+		return SchedulingSnapshotHealth{}, ErrSchedulerCacheNotReady
+	}
+	inspector, ok := s.cache.(schedulingSnapshotInspector)
+	if !ok || inspector == nil {
+		return SchedulingSnapshotHealth{}, ErrSchedulerCacheNotReady
+	}
+	if err := ctx.Err(); err != nil {
+		return SchedulingSnapshotHealth{}, err
+	}
+	return inspector.InspectSnapshot(ctx, s.bucketFor(groupID, platform, s.resolveMode(platform, false)))
+}
+
+func (s *SchedulerSnapshotService) SnapshotContainsAccount(ctx context.Context, groupID *int64, platform string, accountID int64) (bool, error) {
+	if s == nil || accountID <= 0 {
+		return false, nil
+	}
+	inspector, ok := s.cache.(schedulingSnapshotInspector)
+	if !ok || inspector == nil {
+		return false, ErrSchedulerCacheNotReady
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return inspector.SnapshotContainsAccount(ctx, s.bucketFor(groupID, platform, s.resolveMode(platform, false)), accountID)
+}
+
+func (s *SchedulerSnapshotService) DiagnoseOutbox(ctx context.Context) SchedulingSnapshotHealth {
+	health := SchedulingSnapshotHealth{OutboxHealthy: true, RebuildHealthy: true}
+	if s == nil {
+		return health
+	}
+	s.lagMu.Lock()
+	health.OutboxHealthy = !s.outboxLagWarningActive && !s.outboxRebuildLatched
+	health.RebuildHealthy = !s.outboxRebuildLatched && !s.outboxRebuildRunning
+	s.lagMu.Unlock()
+	if s.cache == nil || s.outboxRepo == nil {
+		return health
+	}
+	watermark, err := s.cache.GetOutboxWatermark(ctx)
+	if err != nil {
+		health.OutboxHealthy = false
+		return health
+	}
+	oldest, ok, err := s.outboxRepo.FirstCreatedAtAfter(ctx, watermark)
+	if err != nil || !ok || oldest.IsZero() {
+		return health
+	}
+	lag := time.Since(oldest)
+	if lag > 0 {
+		health.OutboxLagSeconds = int64(lag.Seconds())
+	}
+	return health
+}
+
 func (s *SchedulerSnapshotService) ListSchedulableAccounts(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
 	ctx = ensureSimpleGroupRoutingPolicy(ctx, s.cfg, nil, groupID)
 	useMixed := (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform
@@ -227,8 +288,6 @@ func (s *SchedulerSnapshotService) ListSchedulableAccounts(ctx context.Context, 
 			recordSimpleGroupSelectionError(ctx, err)
 			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] cache read failed: bucket=%s err=%v", bucket.String(), err)
 		} else if hit {
-			// A shared-mode instance may have populated this bucket before the
-			// operator enabled isolation. Snapshot rows retain group membership.
 			if s.cfg.SimpleModeGroupIsolationEnabled() {
 				cached = slices.DeleteFunc(cached, func(a Account) bool { return !a.matchesSchedulingGroup(groupID) })
 			}
@@ -332,7 +391,6 @@ func (s *SchedulerSnapshotService) loadAndPublishFallback(ctx context.Context, b
 	return accounts, nil
 }
 
-// hydrateSelectedAccount checks the full account before handing it to the forwarder.
 func (s *SchedulerSnapshotService) hydrateSelectedAccount(ctx context.Context, groupID *int64, account *Account) (*Account, error) {
 	if s == nil || account == nil {
 		return account, nil
@@ -1100,8 +1158,6 @@ func (s *SchedulerSnapshotService) rebuildFullSnapshot(ctx context.Context, reas
 		return ErrSchedulerCacheNotReady
 	}
 
-	// 所有模式均依赖桶注册表。按分组调度时还要读取活跃分组 ID，
-	// 并在租约内确认分组状态后才可退休历史桶。
 	registered, err := s.cache.ListBuckets(ctx)
 	if err != nil {
 		return err
@@ -1520,8 +1576,6 @@ func (s *SchedulerSnapshotService) loadAccountsFromDB(ctx context.Context, bucke
 	if useMixed {
 		platforms = append(platforms, PlatformAntigravity)
 	}
-	// Cache the configured pool, as model availability does. Time-based blocks
-	// must be checked on each read so expiry needs no write or outbox event.
 	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, s.cfg.UsesSharedSimpleModePool())
 	if err != nil || !useMixed {
 		return accounts, err

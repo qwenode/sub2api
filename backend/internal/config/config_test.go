@@ -574,6 +574,27 @@ func TestLoadDefaultSchedulingConfig(t *testing.T) {
 	if cfg.Gateway.Scheduling.SlotCleanupInterval != 30*time.Second {
 		t.Fatalf("SlotCleanupInterval = %v, want 30s", cfg.Gateway.Scheduling.SlotCleanupInterval)
 	}
+	if cfg.Gateway.Scheduling.Diagnostics.Enabled {
+		t.Fatalf("Diagnostics.Enabled = true, want false")
+	}
+	if cfg.Gateway.Scheduling.Diagnostics.SampleRate != 0.01 {
+		t.Fatalf("Diagnostics.SampleRate = %v, want 0.01", cfg.Gateway.Scheduling.Diagnostics.SampleRate)
+	}
+	if cfg.Gateway.Scheduling.Diagnostics.RetentionSeconds != 900 {
+		t.Fatalf("Diagnostics.RetentionSeconds = %d, want 900", cfg.Gateway.Scheduling.Diagnostics.RetentionSeconds)
+	}
+	if cfg.Gateway.Scheduling.Diagnostics.MaxTraces != 10000 {
+		t.Fatalf("Diagnostics.MaxTraces = %d, want 10000", cfg.Gateway.Scheduling.Diagnostics.MaxTraces)
+	}
+	if cfg.Gateway.Scheduling.Diagnostics.MaxCandidatesPerTrace != 32 {
+		t.Fatalf("Diagnostics.MaxCandidatesPerTrace = %d, want 32", cfg.Gateway.Scheduling.Diagnostics.MaxCandidatesPerTrace)
+	}
+	if !cfg.Gateway.Scheduling.Diagnostics.AlwaysSampleErrors {
+		t.Fatalf("Diagnostics.AlwaysSampleErrors = false, want true")
+	}
+	if cfg.Gateway.Scheduling.Diagnostics.FlushIntervalSeconds != 1 {
+		t.Fatalf("Diagnostics.FlushIntervalSeconds = %d, want 1", cfg.Gateway.Scheduling.Diagnostics.FlushIntervalSeconds)
+	}
 }
 
 func TestLoadDefaultOpenAIFirstOutputTimeoutsDisabled(t *testing.T) {
@@ -1728,7 +1749,6 @@ func TestValidateJWTSecret_UTF8Bytes(t *testing.T) {
 		t.Fatalf("Load() error: %v", err)
 	}
 
-	// 31 bytes (< 32) even though it's 31 characters.
 	cfg.JWT.Secret = strings.Repeat("a", 31)
 	err = cfg.Validate()
 	if err == nil {
@@ -1738,7 +1758,6 @@ func TestValidateJWTSecret_UTF8Bytes(t *testing.T) {
 		t.Fatalf("Validate() error = %v", err)
 	}
 
-	// 32 bytes OK.
 	cfg.JWT.Secret = strings.Repeat("a", 32)
 	err = cfg.Validate()
 	if err != nil {
@@ -2320,6 +2339,31 @@ func TestValidateConfigErrors(t *testing.T) {
 			wantErr: "gateway.scheduling.outbox_lag_rebuild_seconds",
 		},
 		{
+			name:    "gateway scheduling diagnostics sample rate",
+			mutate:  func(c *Config) { c.Gateway.Scheduling.Diagnostics.SampleRate = 1.5 },
+			wantErr: "gateway.scheduling.diagnostics.sample_rate",
+		},
+		{
+			name:    "gateway scheduling diagnostics retention",
+			mutate:  func(c *Config) { c.Gateway.Scheduling.Diagnostics.RetentionSeconds = 0 },
+			wantErr: "gateway.scheduling.diagnostics.retention_seconds",
+		},
+		{
+			name:    "gateway scheduling diagnostics max traces",
+			mutate:  func(c *Config) { c.Gateway.Scheduling.Diagnostics.MaxTraces = 0 },
+			wantErr: "gateway.scheduling.diagnostics.max_traces",
+		},
+		{
+			name:    "gateway scheduling diagnostics max candidates",
+			mutate:  func(c *Config) { c.Gateway.Scheduling.Diagnostics.MaxCandidatesPerTrace = 0 },
+			wantErr: "gateway.scheduling.diagnostics.max_candidates_per_trace",
+		},
+		{
+			name:    "gateway scheduling diagnostics flush interval",
+			mutate:  func(c *Config) { c.Gateway.Scheduling.Diagnostics.FlushIntervalSeconds = 0 },
+			wantErr: "gateway.scheduling.diagnostics.flush_interval_seconds",
+		},
+		{
 			name:    "log level invalid",
 			mutate:  func(c *Config) { c.Log.Level = "trace" },
 			wantErr: "log.level",
@@ -2665,7 +2709,6 @@ func TestValidateConfig_AutoScaleDisabledIgnoreAutoScaleFields(t *testing.T) {
 	cfg.Gateway.UsageRecord.AutoScaleEnabled = false
 	cfg.Gateway.UsageRecord.WorkerCount = 64
 
-	// 自动扩缩容关闭时，这些字段应被忽略，不应导致校验失败。
 	cfg.Gateway.UsageRecord.AutoScaleMinWorkers = 0
 	cfg.Gateway.UsageRecord.AutoScaleMaxWorkers = 0
 	cfg.Gateway.UsageRecord.AutoScaleUpQueuePercent = 0

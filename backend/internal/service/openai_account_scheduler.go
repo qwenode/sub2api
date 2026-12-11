@@ -383,6 +383,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	if err != nil {
 		return nil, decision, err
 	}
+	var trace *schedulingTraceBuilder
+	ctx, trace = startSchedulingTrace(ctx, req.Platform, req.GroupID)
+	defer func() { finishSchedulingTrace(trace, decision, selection, err) }()
 	return selectSimpleOpenAIResult(ctx, s.service.accountRepo, req.ExcludedIDs, func(poolCtx context.Context, excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 		poolReq := req
 		poolReq.ExcludedIDs = excluded
@@ -1407,38 +1410,47 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 	filterStats := openAISelectionFilterStats{pool: len(accounts)}
 	filtered := make([]*Account, 0, len(accounts))
 	loadReq := make([]AccountWithConcurrency, 0, len(accounts))
+	trace := schedulingTraceBuilderFromCtx(ctx)
 	for i := range accounts {
 		account := &accounts[i]
 		if req.ExcludedIDs != nil {
 			if _, excluded := req.ExcludedIDs[account.ID]; excluded {
 				filterStats.exclude("excluded")
+				recordSchedulingTraceCandidateOn(trace, account.ID, "filter", SchedulingReasonExcluded)
 				continue
 			}
 		}
 		if !account.IsSchedulable() {
 			filterStats.exclude("not_schedulable")
+			recordSchedulingTraceCandidateOn(trace, account.ID, "filter", SchedulingReasonNotSchedulable)
 			continue
 		}
 		if account.Platform != NormalizeOpenAICompatiblePlatform(req.Platform) || !account.IsOpenAICompatible() {
 			filterStats.exclude("platform_mismatch")
+			recordSchedulingTraceCandidateOn(trace, account.ID, "filter", SchedulingReasonPlatformMismatch)
 			continue
 		}
 		if s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
 			filterStats.exclude("runtime_blocked")
+			recordSchedulingTraceCandidateOn(trace, account.ID, "filter", SchedulingReasonRuntimeBlocked)
 			continue
 		}
 		if req.RequirePrivacySet && !account.IsPrivacySet() {
 			filterStats.exclude("privacy_not_set")
+			recordSchedulingTraceCandidateOn(trace, account.ID, "filter", SchedulingReasonPrivacyNotSet)
 			continue
 		}
 		if compatible, reason := s.isAccountRequestCompatibleReason(ctx, account, req); !compatible {
 			filterStats.exclude(reason)
+			recordSchedulingTraceCandidateOn(trace, account.ID, "filter", reason)
 			continue
 		}
 		if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 			filterStats.exclude("transport_incompatible")
+			recordSchedulingTraceCandidateOn(trace, account.ID, "filter", SchedulingReasonTransportIncompatible)
 			continue
 		}
+		recordSchedulingTraceCandidateOn(trace, account.ID, "eligible", "")
 		filtered = append(filtered, account)
 		loadReq = append(loadReq, AccountWithConcurrency{
 			ID:             account.ID,
