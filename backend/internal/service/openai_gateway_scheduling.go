@@ -1151,6 +1151,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwarenessInGroupPool(ctx con
 		if reason := openAICompatibleAccountEligibilityFailureReason(ctx, acc, platform, requestedModel, false, requiredCapability); reason != "" {
 			filterStats.exclude(reason)
 			recordSchedulingTraceCandidateOn(trace, acc.ID, "filter", reason)
+			if reason == "model_rate_limited" {
+				filterStats.excludeModelRateLimited(ctx, acc, requestedModel)
+			}
 			continue
 		}
 		if !parentHealthyForShadow(acc, parentLookupL2) {
