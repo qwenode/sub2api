@@ -406,7 +406,7 @@ func (s *defaultOpenAIAccountScheduler) attemptPreviousResponseLayer(
 		hasGroupMetadata := len(selection.Account.GroupIDs) > 0 || len(selection.Account.AccountGroups) > 0
 		groupCompatible := !hasGroupMetadata || selection.Account.matchesSchedulingGroup(req.GroupID)
 		if hasGroupMetadata && s.service != nil {
-			groupCompatible = s.service.openAIAccountMatchesSchedulingGroup(selection.Account, req.GroupID)
+			groupCompatible = s.service.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
 		}
 		if !groupCompatible ||
 			!compatible || !s.isAccountTransportCompatible(selection.Account, req.RequiredTransport) {
